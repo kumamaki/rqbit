@@ -422,6 +422,166 @@ impl Default for DhtSessionConfig {
     }
 }
 
+/// Custom network stack paired with the local HTTP proxy URL used by reqwest.
+///
+/// Pairing both fields guarantees a session cannot set a custom network
+/// without also confining HTTP(S) traffic (web trackers, `.torrent` URLs,
+/// blocklists, allowlists) to an explicit local `socks5h` loopback proxy.
+pub struct CustomNetworkOptions {
+    pub network: Arc<dyn librqbit_core::network::Network>,
+    /// Must be a `socks5h://` URL targeting a literal loopback IP and non-zero port.
+    pub http_proxy_url: String,
+}
+
+impl std::fmt::Debug for CustomNetworkOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomNetworkOptions")
+            .field("network", &self.network)
+            .field("http_proxy_url", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Typed validation errors returned before any socket or lookup runs when
+/// [`SessionOptions::network`] is combined with incompatible options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CustomNetworkConfigError {
+    #[error("SessionOptions::listen is not supported with a custom network")]
+    ListenerUnsupported,
+    #[error("SessionOptions::disable_local_service_discovery must be true with a custom network")]
+    LocalServiceDiscoveryUnsupported,
+    #[error("SessionOptions::bind_device_name is not supported with a custom network")]
+    BindDeviceUnsupported,
+    #[error("ConnectionOptions::proxy_url is not supported with a custom network")]
+    ConnectProxyUrlUnsupported,
+    #[error("ConnectionOptions::enable_tcp must be true with a custom network")]
+    TcpDisabled,
+    #[error("DhtSessionConfig::port is not supported with a custom network")]
+    DhtPortUnsupported,
+    #[error("DhtSessionConfig::persistence is not supported with a custom network")]
+    DhtPersistenceUnsupported,
+    #[error("SessionPersistenceConfig::Postgres is not supported with a custom network")]
+    PostgresPersistenceUnsupported,
+    #[error(
+        "CustomNetworkOptions::http_proxy_url must use socks5h on a literal loopback IP with a non-zero port"
+    )]
+    InvalidHttpProxyUrl,
+}
+
+fn validate_custom_http_proxy(
+    http_proxy_url: &str,
+) -> Result<reqwest::Proxy, CustomNetworkConfigError> {
+    let parsed = url::Url::parse(http_proxy_url)
+        .map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)?;
+    if parsed.scheme() != "socks5h" {
+        return Err(CustomNetworkConfigError::InvalidHttpProxyUrl);
+    }
+    let is_literal_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        // Non-special schemes like `socks5h` leave dotted-quad IPv4 literals as
+        // `Host::Domain` per the WHATWG URL spec, so parse strict IPv4 literals.
+        Some(url::Host::Domain(host)) => host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    };
+    if !is_literal_loopback
+        || !matches!(parsed.port(), Some(1..))
+        || !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(CustomNetworkConfigError::InvalidHttpProxyUrl);
+    }
+    // `hyper-util`'s proxy matcher parses the configured URL as `http::Uri` and
+    // silently treats a parse failure as "no proxy". Reject anything `http::Uri`
+    // cannot parse up front so requests never bypass the proxy.
+    let _uri: http::Uri = http_proxy_url
+        .parse()
+        .map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)?;
+    reqwest::Proxy::all(http_proxy_url).map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)
+}
+
+fn validate_custom_network_options(
+    opts: &SessionOptions,
+    custom: &CustomNetworkOptions,
+) -> Result<reqwest::Proxy, CustomNetworkConfigError> {
+    // Exhaustively destructure SessionOptions so adding a new field fails to
+    // compile until its interaction with a custom network is decided.
+    let SessionOptions {
+        dht,
+        bind_device_name,
+        disable_trackers: _,
+        fastresume: _,
+        persistence,
+        peer_id: _,
+        listen,
+        connect,
+        default_storage_factory: _,
+        cancellation_token: _,
+        concurrent_init_limit: _,
+        runtime_worker_threads: _,
+        root_span: _,
+        ratelimits: _,
+        blocklist_url: _,
+        allowlist_url: _,
+        trackers: _,
+        peer_limit: _,
+        #[cfg(feature = "disable-upload")]
+            disable_upload: _,
+        disable_local_service_discovery,
+        ipv4_only: _,
+        client_name_and_version: _,
+        network: _,
+    } = opts;
+
+    if listen.is_some() {
+        return Err(CustomNetworkConfigError::ListenerUnsupported);
+    }
+    if !*disable_local_service_discovery {
+        return Err(CustomNetworkConfigError::LocalServiceDiscoveryUnsupported);
+    }
+    if bind_device_name.is_some() {
+        return Err(CustomNetworkConfigError::BindDeviceUnsupported);
+    }
+    if let Some(ConnectionOptions {
+        proxy_url,
+        enable_tcp,
+        peer_opts: _,
+    }) = connect
+    {
+        if proxy_url.is_some() {
+            return Err(CustomNetworkConfigError::ConnectProxyUrlUnsupported);
+        }
+        if !*enable_tcp {
+            return Err(CustomNetworkConfigError::TcpDisabled);
+        }
+    }
+    if let Some(DhtSessionConfig {
+        bootstrap_addrs: _,
+        port,
+        persistence: dht_persistence,
+    }) = dht
+    {
+        if port.is_some() {
+            return Err(CustomNetworkConfigError::DhtPortUnsupported);
+        }
+        if dht_persistence.is_some() {
+            return Err(CustomNetworkConfigError::DhtPersistenceUnsupported);
+        }
+    }
+    match persistence {
+        None | Some(SessionPersistenceConfig::Json { .. }) => {}
+        #[cfg(feature = "postgres")]
+        Some(SessionPersistenceConfig::Postgres { .. }) => {
+            return Err(CustomNetworkConfigError::PostgresPersistenceUnsupported);
+        }
+    }
+
+    validate_custom_http_proxy(&custom.http_proxy_url)
+}
+
 pub struct SessionOptions {
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
@@ -486,6 +646,9 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Custom network stack and local `socks5h` HTTP proxy.
+    pub network: Option<CustomNetworkOptions>,
 }
 
 impl Default for SessionOptions {
@@ -514,6 +677,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            network: None,
         }
     }
 }
@@ -577,6 +741,16 @@ impl Session {
         mut opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
+            let custom_http_proxy = match opts.network.as_ref() {
+                Some(custom) => Some(validate_custom_network_options(&opts, custom)?),
+                None => None,
+            };
+            let custom_network = opts.network.take().map(|custom| custom.network);
+            let ipv4_only = opts.ipv4_only
+                || custom_network
+                    .as_ref()
+                    .is_some_and(|network| !network.supports_ipv6());
+
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -615,7 +789,7 @@ impl Session {
                     PersistentDht::create(
                         persistence_config,
                         dht_config.port,
-                        opts.ipv4_only,
+                        ipv4_only,
                         dht_config.bootstrap_addrs,
                         Some(token.clone()),
                         bind_device.as_ref(),
@@ -623,12 +797,13 @@ impl Session {
                     .await
                     .context("error initializing persistent DHT")?
                 } else {
-                    let listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
+                    let listen_addr = dht_listen_addr(dht_config.port, None, ipv4_only);
                     DhtBuilder::with_config(DhtConfig {
                         bootstrap_addrs: dht_config.bootstrap_addrs,
                         cancellation_token: Some(token.child_token()),
                         bind_device: bind_device.as_ref(),
                         listen_addr: Some(listen_addr),
+                        network: custom_network.clone(),
                         ..Default::default()
                     })
                     .await
@@ -711,7 +886,9 @@ impl Session {
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
             let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
+                let builder = if let Some(proxy) = custom_http_proxy {
+                    reqwest::Client::builder().no_proxy().proxy(proxy)
+                } else if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
@@ -737,7 +914,8 @@ impl Session {
                     socks_proxy_config: proxy_config,
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
-                    ipv4_only: opts.ipv4_only,
+                    ipv4_only,
+                    network: custom_network.clone(),
                 })
                 .await
                 .context("error creating stream connector")?,
@@ -765,9 +943,14 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            let udp_tracker_client = match custom_network {
+                Some(network) => UdpTrackerClient::new_with_network(token.clone(), network)
+                    .await
+                    .context("error creating UDP tracker client")?,
+                None => UdpTrackerClient::new(token.clone(), bind_device.as_ref())
+                    .await
+                    .context("error creating UDP tracker client")?,
+            };
 
             let lsd = {
                 if opts.disable_local_service_discovery {
@@ -808,7 +991,7 @@ impl Session {
                 )),
                 udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
-                ipv4_only: opts.ipv4_only,
+                ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,

@@ -1,6 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
+use librqbit_core::network::Network;
 use librqbit_dualstack_sockets::ConnectOpts;
 use librqbit_utp::{BindDevice, UtpSocketUdp};
 use serde::Serialize;
@@ -65,6 +66,7 @@ pub(crate) struct StreamConnectorArgs {
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
     pub ipv4_only: bool,
+    pub network: Option<Arc<dyn Network>>,
 }
 
 impl SocksProxyConfig {
@@ -135,6 +137,7 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
+    network: Option<Arc<dyn Network>>,
 }
 
 impl StreamConnector {
@@ -160,6 +163,7 @@ impl StreamConnector {
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
+            network: config.network,
         })
     }
 
@@ -225,6 +229,24 @@ impl StreamConnector {
                 "ipv6 disabled, skipping connection to {}",
                 addr
             )));
+        }
+
+        if let Some(network) = self.network.as_ref() {
+            let stream = self
+                .with_stat(
+                    ConnectionKind::Tcp,
+                    addr.is_ipv6(),
+                    network.connect_tcp(addr),
+                )
+                .await
+                .map_err(|error| Error::Anyhow(error.into()))?;
+            let (read, write) = tokio::io::split(stream);
+            debug!(?addr, "connected over custom network");
+            return Ok((
+                ConnectionKind::Tcp,
+                Box::new(read.into_vectored_compat()),
+                Box::new(write),
+            ));
         }
 
         if let Some(proxy) = self.proxy_config.as_ref() {

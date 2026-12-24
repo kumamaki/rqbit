@@ -7,7 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use librqbit_core::{hash_id::Id20, spawn_utils::spawn_with_cancel};
+use librqbit_core::{
+    hash_id::Id20,
+    network::{Network, UdpError, UdpSocket as CustomUdpSocket},
+    spawn_utils::spawn_with_cancel,
+};
 use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -242,8 +246,30 @@ struct ClientLocked {
     transactions: HashMap<TransactionId, tokio::sync::oneshot::Sender<Response>>,
 }
 
+enum TrackerSocket {
+    Dualstack(UdpSocket),
+    Custom(Arc<dyn CustomUdpSocket>),
+}
+
+impl TrackerSocket {
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), UdpError> {
+        match self {
+            Self::Dualstack(sock) => sock.recv_from(buf).await.map_err(UdpError::Datagram),
+            Self::Custom(sock) => sock.recv_from(buf).await,
+        }
+    }
+
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, UdpError> {
+        match self {
+            Self::Dualstack(sock) => sock.send_to(buf, addr).await.map_err(UdpError::Datagram),
+            Self::Custom(sock) => sock.send_to(buf, addr).await,
+        }
+    }
+}
+
 struct ClientShared {
-    sock: UdpSocket,
+    sock: TrackerSocket,
+    network: Option<Arc<dyn Network>>,
     locked: RwLock<ClientLocked>,
 }
 
@@ -279,9 +305,38 @@ impl UdpTrackerClient {
         )
         .with_context(|| format!("error creating UDP socket at {addr}"))?;
 
+        Ok(Self::start(
+            TrackerSocket::Dualstack(sock),
+            None,
+            cancel_token,
+        ))
+    }
+
+    pub async fn new_with_network(
+        cancel_token: CancellationToken,
+        network: Arc<dyn Network>,
+    ) -> anyhow::Result<Self> {
+        let sock = network
+            .bind_udp()
+            .await
+            .context("error creating custom UDP socket for tracker client")?;
+
+        Ok(Self::start(
+            TrackerSocket::Custom(sock),
+            Some(network),
+            cancel_token,
+        ))
+    }
+
+    fn start(
+        sock: TrackerSocket,
+        network: Option<Arc<dyn Network>>,
+        cancel_token: CancellationToken,
+    ) -> Self {
         let client = Self {
             state: Arc::new(ClientShared {
                 sock,
+                network,
                 locked: RwLock::new(Default::default()),
             }),
         };
@@ -291,7 +346,18 @@ impl UdpTrackerClient {
             async move { client.run().await }
         });
 
-        Ok(client)
+        client
+    }
+
+    pub(crate) fn network(&self) -> Option<&Arc<dyn Network>> {
+        self.state.network.as_ref()
+    }
+
+    pub(crate) fn supports_ipv6(&self) -> bool {
+        self.state
+            .network
+            .as_ref()
+            .is_none_or(|network| network.supports_ipv6())
     }
 
     async fn run(self) -> anyhow::Result<()> {
@@ -299,8 +365,13 @@ impl UdpTrackerClient {
         loop {
             let (len, addr) = match self.state.sock.recv_from(&mut buf).await {
                 Ok(r) => r,
-                Err(e) => {
-                    warn!("error in UdpSocket::recv_from: {e:#}");
+                Err(UdpError::Closed) => {
+                    debug!("UDP tracker socket closed, stopping reader");
+                    self.state.locked.write().transactions.clear();
+                    return Ok(());
+                }
+                Err(UdpError::Datagram(error)) => {
+                    warn!("error in UdpSocket::recv_from: {error:#}");
                     continue;
                 }
             };
@@ -421,6 +492,7 @@ impl UdpTrackerClient {
 mod tests {
     use std::{io::Write, str::FromStr};
 
+    use super::*;
     use librqbit_core::{hash_id::Id20, peer_id::generate_peer_id};
 
     use crate::tracker_comms_udp::{
@@ -499,5 +571,225 @@ mod tests {
             }
             other => panic!("unexpected response {:?}", other),
         }
+    }
+
+    type RecvItem = Result<(Vec<u8>, SocketAddr), UdpError>;
+
+    struct FakeUdpSocket {
+        recv_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<RecvItem>>,
+        recv_tx: tokio::sync::mpsc::UnboundedSender<RecvItem>,
+        recv_calls: std::sync::atomic::AtomicUsize,
+        send_targets: parking_lot::Mutex<Vec<SocketAddr>>,
+        auto_reply_connect: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeUdpSocket {
+        fn new() -> Arc<Self> {
+            let (recv_tx, recv_rx) = tokio::sync::mpsc::unbounded_channel();
+            Arc::new(Self {
+                recv_rx: tokio::sync::Mutex::new(recv_rx),
+                recv_tx,
+                recv_calls: std::sync::atomic::AtomicUsize::new(0),
+                send_targets: parking_lot::Mutex::new(Vec::new()),
+                auto_reply_connect: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl CustomUdpSocket for FakeUdpSocket {
+        fn send_to<'a>(
+            &'a self,
+            buf: &'a [u8],
+            target: SocketAddr,
+        ) -> librqbit_core::network::BoxFuture<'a, Result<usize, UdpError>> {
+            Box::pin(async move {
+                self.send_targets.lock().push(target);
+                if self
+                    .auto_reply_connect
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && buf.len() >= 16
+                {
+                    let tid = &buf[12..16];
+                    let mut reply = Vec::with_capacity(16);
+                    reply.extend_from_slice(&0u32.to_be_bytes());
+                    reply.extend_from_slice(tid);
+                    reply.extend_from_slice(&0x1122334455667788u64.to_be_bytes());
+                    let _ = self.recv_tx.send(Ok((reply, target)));
+                }
+                Ok(buf.len())
+            })
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+        ) -> librqbit_core::network::BoxFuture<'a, Result<(usize, SocketAddr), UdpError>> {
+            Box::pin(async move {
+                self.recv_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut rx = self.recv_rx.lock().await;
+                match rx.recv().await {
+                    Some(Ok((data, addr))) => {
+                        let len = data.len().min(buf.len());
+                        buf[..len].copy_from_slice(&data[..len]);
+                        Ok((len, addr))
+                    }
+                    Some(Err(error)) => Err(error),
+                    None => Err(UdpError::Closed),
+                }
+            })
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(([127, 0, 0, 1], 40000).into())
+        }
+    }
+
+    struct FakeNetwork {
+        sock: Arc<FakeUdpSocket>,
+        supports_ipv6: bool,
+        resolved: Vec<SocketAddr>,
+    }
+
+    impl std::fmt::Debug for FakeNetwork {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FakeNetwork")
+                .field("supports_ipv6", &self.supports_ipv6)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Network for FakeNetwork {
+        fn connect_tcp(
+            &self,
+            _addr: SocketAddr,
+        ) -> librqbit_core::network::BoxFuture<
+            '_,
+            std::io::Result<librqbit_core::network::BoxAsyncStream>,
+        > {
+            Box::pin(async { Err(std::io::Error::other("unused")) })
+        }
+
+        fn bind_udp(
+            &self,
+        ) -> librqbit_core::network::BoxFuture<'_, std::io::Result<Arc<dyn CustomUdpSocket>>>
+        {
+            let sock: Arc<dyn CustomUdpSocket> = self.sock.clone();
+            Box::pin(async move { Ok(sock) })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> librqbit_core::network::BoxFuture<'a, std::io::Result<Vec<SocketAddr>>> {
+            let resolved = self.resolved.clone();
+            Box::pin(async move { Ok(resolved) })
+        }
+
+        fn supports_ipv6(&self) -> bool {
+            self.supports_ipv6
+        }
+    }
+
+    #[tokio::test]
+    async fn test_closed_udp_socket_ends_tracker_task_and_datagram_error_continues() {
+        let sock = FakeUdpSocket::new();
+        let sock_weak = Arc::downgrade(&sock);
+        let recv_tx = sock.recv_tx.clone();
+        let net: Arc<dyn Network> = Arc::new(FakeNetwork {
+            sock: sock.clone(),
+            supports_ipv6: false,
+            resolved: Vec::new(),
+        });
+
+        let token = CancellationToken::new();
+        let client = UdpTrackerClient::new_with_network(token.clone(), net)
+            .await
+            .unwrap();
+
+        // A single datagram error must not terminate the reader loop.
+        recv_tx
+            .send(Err(UdpError::Datagram(std::io::Error::other(
+                "single datagram failed",
+            ))))
+            .unwrap();
+        sock.auto_reply_connect
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let v4_tracker: SocketAddr = ([127, 0, 0, 1], 6969).into();
+        let conn_id =
+            tokio::time::timeout(Duration::from_secs(2), client.get_connection_id(v4_tracker))
+                .await
+                .expect("reader should still answer after a single datagram error")
+                .unwrap();
+        assert_eq!(conn_id, 0x1122334455667788);
+
+        // Closing the UDP socket ends the background task without cancelling the token.
+        let calls_before_close = sock.recv_calls.load(std::sync::atomic::Ordering::SeqCst);
+        drop(sock);
+        drop(client);
+        recv_tx.send(Err(UdpError::Closed)).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sock_weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("UDP tracker reader task should exit when socket closes");
+
+        assert!(!token.is_cancelled());
+        assert!(calls_before_close >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_dual_stack_tracker_name_uses_ipv4_when_ipv6_unsupported() {
+        let v4: SocketAddr = ([127, 0, 0, 1], 6969).into();
+        let v6: SocketAddr = "[::1]:6969".parse().unwrap();
+        let sock = FakeUdpSocket::new();
+        let net: Arc<dyn Network> = Arc::new(FakeNetwork {
+            sock: sock.clone(),
+            supports_ipv6: false,
+            resolved: vec![v6, v4],
+        });
+
+        let resolved = crate::tracker_comms::udp_tracker_to_socket_addrs(
+            url::Host::Domain("tracker.test"),
+            6969,
+            Some(&net),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolved,
+            crate::tracker_comms::UdpTrackerResolveResult::One(addr) if addr == v4
+        ));
+
+        // Literal IPv6 UDP tracker exits immediately without sending anything.
+        let token = CancellationToken::new();
+        let client = UdpTrackerClient::new_with_network(token.clone(), net)
+            .await
+            .unwrap();
+        let mut stream = crate::TrackerComms::start(
+            Id20::default(),
+            Id20::default(),
+            std::collections::HashSet::from(["udp://[::1]:6969/announce".parse().unwrap()]),
+            Box::new(()),
+            None,
+            6881,
+            reqwest::Client::new(),
+            client,
+        )
+        .unwrap();
+        let item = tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::StreamExt::next(&mut stream),
+        )
+        .await
+        .expect("literal IPv6 tracker monitor should exit immediately");
+        assert!(item.is_none());
+        assert!(sock.send_targets.lock().is_empty());
+        token.cancel();
     }
 }

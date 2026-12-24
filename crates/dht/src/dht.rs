@@ -31,6 +31,7 @@ use librqbit_core::{
     compact_ip::{CompactSerialize, CompactSerializeFixedLen},
     crate_version,
     hash_id::Id20,
+    network::{Network, UdpError, UdpSocket as CustomUdpSocket},
     peer_id::generate_azereus_style,
     spawn_utils::{spawn, spawn_with_cancel},
 };
@@ -581,6 +582,7 @@ pub struct DhtState {
     routing_table_v4: RwLock<RoutingTable>,
     routing_table_v6: RwLock<RoutingTable>,
     listen_addr: SocketAddr,
+    allow_ipv6: bool,
 
     // Sending requests to the worker.
     rate_limiter: RateLimiter,
@@ -593,12 +595,14 @@ pub struct DhtState {
 }
 
 impl DhtState {
+    #[allow(clippy::too_many_arguments)]
     fn new_internal(
         id: Id20,
         sender: UnboundedSender<WorkerSendRequest>,
         routing_table_v4: Option<RoutingTable>,
         routing_table_v6: Option<RoutingTable>,
         listen_addr: SocketAddr,
+        allow_ipv6: bool,
         peer_store: PeerStore,
         cancellation_token: CancellationToken,
     ) -> Self {
@@ -612,6 +616,7 @@ impl DhtState {
             routing_table_v6: RwLock::new(routing_table_v6),
             worker_sender: sender,
             listen_addr,
+            allow_ipv6,
             rate_limiter: make_rate_limiter(),
             peer_store,
             cancellation_token,
@@ -619,6 +624,9 @@ impl DhtState {
     }
 
     async fn request(&self, request: Request, addr: SocketAddr) -> crate::Result<ResponseOrError> {
+        if !self.allow_ipv6 && addr.is_ipv6() {
+            return Err(Error::Ipv6Unsupported);
+        }
         self.rate_limiter.acquire_one().await;
         let (tid, message) = self.create_request(request, addr);
         let key = (tid, addr);
@@ -964,8 +972,87 @@ impl core::fmt::Debug for ResponseOrError {
     }
 }
 
+enum DhtSocket {
+    Dualstack(UdpSocket),
+    Custom(Arc<dyn CustomUdpSocket>),
+}
+
+impl DhtSocket {
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, UdpError> {
+        match self {
+            Self::Dualstack(sock) => sock.send_to(buf, addr).await.map_err(UdpError::Datagram),
+            Self::Custom(sock) => sock.send_to(buf, addr).await,
+        }
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> crate::Result<Option<(usize, SocketAddr)>> {
+        match self {
+            Self::Dualstack(sock) => match sock.recv_from(buf).await {
+                Ok(result) => Ok(Some(result)),
+                Err(error) if is_datagram_error(&error) => {
+                    debug!("ignoring UDP receive error: {error:#}");
+                    Ok(None)
+                }
+                Err(error) => Err(Error::Recv(error)),
+            },
+            Self::Custom(sock) => match sock.recv_from(buf).await {
+                Ok(result) => Ok(Some(result)),
+                Err(UdpError::Datagram(error)) => {
+                    debug!("ignoring UDP receive error: {error:#}");
+                    Ok(None)
+                }
+                Err(UdpError::Closed) => {
+                    debug!("DHT UDP socket closed, stopping reader");
+                    Err(Error::SocketClosed)
+                }
+            },
+        }
+    }
+}
+
+async fn resolve_bootstrap_addr(
+    network: Option<&Arc<dyn Network>>,
+    hostname: &str,
+) -> crate::Result<Vec<SocketAddr>> {
+    match network {
+        None => Ok(tokio::net::lookup_host(hostname)
+            .await
+            .map_err(|err| Error::lookup(hostname, err))?
+            .collect()),
+        Some(network) => {
+            if let Ok(addr) = hostname.parse::<SocketAddr>() {
+                return Ok(vec![addr]);
+            }
+            let (host, port_str) = hostname.rsplit_once(':').ok_or_else(|| {
+                Error::lookup(
+                    hostname,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "missing port in bootstrap address",
+                    ),
+                )
+            })?;
+            let port = port_str.parse::<u16>().map_err(|error| {
+                Error::lookup(
+                    hostname,
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error),
+                )
+            })?;
+            let host = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            network
+                .resolve(host, port)
+                .await
+                .map_err(|err| Error::lookup(hostname, err))
+        }
+    }
+}
+
 struct DhtWorker {
-    socket: UdpSocket,
+    socket: DhtSocket,
+    network: Option<Arc<dyn Network>>,
     dht: Arc<DhtState>,
 }
 
@@ -995,10 +1082,10 @@ impl DhtWorker {
     }
 
     async fn bootstrap_hostname(&self, hostname: &str) -> crate::Result<()> {
-        let addrs = tokio::net::lookup_host(hostname)
-            .await
-            .map_err(|err| Error::lookup(hostname, err))?
-            .collect::<Vec<_>>();
+        let addrs = resolve_bootstrap_addr(self.network.as_ref(), hostname).await?;
+        if !self.dht.allow_ipv6 && !addrs.is_empty() && addrs.iter().all(|a| a.is_ipv6()) {
+            return Err(Error::Ipv6Unsupported);
+        }
         let v4 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
             self.dht.id,
@@ -1026,6 +1113,7 @@ impl DhtWorker {
 
         (|| self.bootstrap_hostname(addr))
             .retry(backoff)
+            .when(|error| !matches!(error, Error::Ipv6Unsupported))
             .notify(|error, retry_in| {
                 warn!(?retry_in, ?addr, "error in bootstrap: {error:#}");
             })
@@ -1040,12 +1128,15 @@ impl DhtWorker {
             futs.push(self.bootstrap_hostname_with_backoff(addr));
         }
         let mut successes = 0;
+        let mut skipped_ipv6 = 0;
         while let Some(resp) = futs.next().await {
-            if resp.is_ok() {
-                successes += 1
+            match resp {
+                Ok(()) => successes += 1,
+                Err(Error::Ipv6Unsupported) => skipped_ipv6 += 1,
+                Err(_) => {}
             }
         }
-        if successes == 0 {
+        if successes == 0 && skipped_ipv6 == 0 {
             return Err(Error::BootstrapFailed);
         }
         Ok(())
@@ -1163,7 +1254,7 @@ impl DhtWorker {
 
     async fn framer(
         &self,
-        socket: &UdpSocket,
+        socket: &DhtSocket,
         mut input_rx: UnboundedReceiver<WorkerSendRequest>,
         output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
     ) -> crate::Result<()> {
@@ -1187,10 +1278,21 @@ impl DhtWorker {
                     message.kind,
                 )
                 .unwrap();
-                if let Err(e) = socket.send_to(&buf, addr).await {
-                    debug!("error sending to {addr}: {e:#}");
-                    if let Some(tid) = our_tid {
-                        self.on_send_error(tid, addr, Error::Send(e));
+                if let Err(error) = socket.send_to(&buf, addr).await {
+                    match error {
+                        UdpError::Closed => {
+                            debug!("DHT UDP socket closed during send");
+                            if let Some(tid) = our_tid {
+                                self.on_send_error(tid, addr, Error::SocketClosed);
+                            }
+                            return Err(Error::SocketClosed);
+                        }
+                        UdpError::Datagram(error) => {
+                            debug!("error sending to {addr}: {error:#}");
+                            if let Some(tid) = our_tid {
+                                self.on_send_error(tid, addr, Error::Send(error));
+                            }
+                        }
                     }
                 }
             }
@@ -1199,13 +1301,8 @@ impl DhtWorker {
         let reader = async {
             let mut buf = vec![0u8; 16384];
             loop {
-                let (size, addr) = match socket.recv_from(&mut buf).await {
-                    Ok(r) => r,
-                    Err(e) if is_datagram_error(&e) => {
-                        debug!("ignoring UDP receive error: {e:#}");
-                        continue;
-                    }
-                    Err(e) => return Err(Error::Recv(e)),
+                let Some((size, addr)) = socket.recv_from(&mut buf).await? else {
+                    continue;
                 };
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {
                     Ok(msg) => match output_tx.send((msg, addr)).await {
@@ -1306,6 +1403,7 @@ pub struct DhtConfig<'a> {
     pub peer_store: Option<PeerStore>,
     pub cancellation_token: Option<CancellationToken>,
     pub bind_device: Option<&'a BindDevice>,
+    pub network: Option<Arc<dyn Network>>,
 }
 
 impl DhtState {
@@ -1319,20 +1417,34 @@ impl DhtState {
     #[inline(never)]
     pub fn with_config<'a>(mut config: DhtConfig<'a>) -> BoxFuture<'a, crate::Result<Arc<Self>>> {
         async move {
-            let addr = config
-                .listen_addr
-                .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into());
-            let socket = UdpSocket::bind_udp(
-                addr,
-                librqbit_dualstack_sockets::BindOpts {
-                    request_dualstack: true,
-                    reuseport: false,
-                    device: config.bind_device,
-                },
-            )
-            .map_err(|e| Error::Bind(Box::new(e)))?;
+            let network = config.network.take();
+            let allow_ipv6 = network
+                .as_ref()
+                .is_none_or(|network| network.supports_ipv6());
+            let (socket, listen_addr) = match network.as_ref() {
+                Some(network) => {
+                    let sock = network.bind_udp().await.map_err(Error::BindCustom)?;
+                    let listen_addr = sock.local_addr().map_err(Error::BindCustom)?;
+                    (DhtSocket::Custom(sock), listen_addr)
+                }
+                None => {
+                    let addr = config
+                        .listen_addr
+                        .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into());
+                    let sock = UdpSocket::bind_udp(
+                        addr,
+                        librqbit_dualstack_sockets::BindOpts {
+                            request_dualstack: true,
+                            reuseport: false,
+                            device: config.bind_device,
+                        },
+                    )
+                    .map_err(|e| Error::Bind(Box::new(e)))?;
+                    let listen_addr = sock.bind_addr();
+                    (DhtSocket::Dualstack(sock), listen_addr)
+                }
+            };
 
-            let listen_addr = socket.bind_addr();
             info!("DHT listening on {:?}", listen_addr);
 
             let peer_id = config
@@ -1352,6 +1464,7 @@ impl DhtState {
                 config.routing_table,
                 config.routing_table_v6,
                 listen_addr,
+                allow_ipv6,
                 config.peer_store.unwrap_or_else(|| PeerStore::new(peer_id)),
                 token,
             ));
@@ -1363,7 +1476,11 @@ impl DhtState {
                 {
                     let state = state.clone();
                     async move {
-                        let worker = DhtWorker { socket, dht: state };
+                        let worker = DhtWorker {
+                            socket,
+                            network,
+                            dht: state,
+                        };
                         worker.start(in_rx, &bootstrap_addrs).await
                     }
                 },
@@ -1497,5 +1614,180 @@ mod tests {
         // Some platforms refuse to send a datagram this large, which is fine.
         let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
         assert_answers_ping(&dht).await;
+    }
+
+    #[tokio::test]
+    async fn test_custom_network_dht_closed_socket_exits_and_skips_ipv6() {
+        use librqbit_core::network::{
+            BoxAsyncStream, BoxFuture, Network, UdpError, UdpSocket as CustomUdpSocket,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        type RecvItem = Result<(Vec<u8>, SocketAddr), UdpError>;
+
+        struct FakeDhtSocket {
+            recv_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<RecvItem>>,
+            sent_targets: parking_lot::Mutex<Vec<SocketAddr>>,
+            sent_notify: tokio::sync::Notify,
+            recv_calls: AtomicUsize,
+        }
+
+        impl CustomUdpSocket for FakeDhtSocket {
+            fn send_to<'a>(
+                &'a self,
+                buf: &'a [u8],
+                target: SocketAddr,
+            ) -> BoxFuture<'a, Result<usize, UdpError>> {
+                Box::pin(async move {
+                    self.sent_targets.lock().push(target);
+                    self.sent_notify.notify_waiters();
+                    Ok(buf.len())
+                })
+            }
+
+            fn recv_from<'a>(
+                &'a self,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, Result<(usize, SocketAddr), UdpError>> {
+                Box::pin(async move {
+                    self.recv_calls.fetch_add(1, Ordering::SeqCst);
+                    let mut rx = self.recv_rx.lock().await;
+                    match rx.recv().await {
+                        Some(Ok((data, addr))) => {
+                            let len = data.len().min(buf.len());
+                            buf[..len].copy_from_slice(&data[..len]);
+                            Ok((len, addr))
+                        }
+                        Some(Err(error)) => Err(error),
+                        None => Err(UdpError::Closed),
+                    }
+                })
+            }
+
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok((Ipv4Addr::LOCALHOST, 40001).into())
+            }
+        }
+
+        struct FakeDhtNetwork {
+            sock: Arc<FakeDhtSocket>,
+            lookups: parking_lot::Mutex<Vec<(String, u16)>>,
+            v4_target: SocketAddr,
+        }
+
+        impl std::fmt::Debug for FakeDhtNetwork {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("FakeDhtNetwork").finish_non_exhaustive()
+            }
+        }
+
+        impl Network for FakeDhtNetwork {
+            fn connect_tcp(
+                &self,
+                _addr: SocketAddr,
+            ) -> BoxFuture<'_, std::io::Result<BoxAsyncStream>> {
+                Box::pin(async { Err(std::io::Error::other("unused")) })
+            }
+
+            fn bind_udp(&self) -> BoxFuture<'_, std::io::Result<Arc<dyn CustomUdpSocket>>> {
+                let sock: Arc<dyn CustomUdpSocket> = self.sock.clone();
+                Box::pin(async move { Ok(sock) })
+            }
+
+            fn resolve<'a>(
+                &'a self,
+                host: &'a str,
+                port: u16,
+            ) -> BoxFuture<'a, std::io::Result<Vec<SocketAddr>>> {
+                self.lookups.lock().push((host.to_owned(), port));
+                let addrs = if host == "v6only.test" {
+                    vec!["[::1]:6881".parse().unwrap()]
+                } else {
+                    vec!["[::1]:6881".parse().unwrap(), self.v4_target]
+                };
+                Box::pin(async move { Ok(addrs) })
+            }
+
+            fn supports_ipv6(&self) -> bool {
+                false
+            }
+        }
+
+        let (recv_tx, recv_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sock = Arc::new(FakeDhtSocket {
+            recv_rx: tokio::sync::Mutex::new(recv_rx),
+            sent_targets: parking_lot::Mutex::new(Vec::new()),
+            sent_notify: tokio::sync::Notify::new(),
+            recv_calls: AtomicUsize::new(0),
+        });
+        let sock_weak = Arc::downgrade(&sock);
+        let v4_target: SocketAddr = (Ipv4Addr::LOCALHOST, 6881).into();
+        let network = Arc::new(FakeDhtNetwork {
+            sock: sock.clone(),
+            lookups: parking_lot::Mutex::new(Vec::new()),
+            v4_target,
+        });
+
+        // Feed a single datagram error before bootstrap completes to confirm it does not exit.
+        recv_tx
+            .send(Err(UdpError::Datagram(std::io::Error::other(
+                "single datagram error",
+            ))))
+            .unwrap();
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let dht = DhtState::with_config(DhtConfig {
+            bootstrap_addrs: Some(vec![
+                "[::1]:6881".into(),
+                "v6only.test:6881".into(),
+                "dht.test:6881".into(),
+            ]),
+            cancellation_token: Some(token.clone()),
+            network: Some(network.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sock.sent_targets.lock().contains(&v4_target) {
+                    break;
+                }
+                sock.sent_notify.notified().await;
+            }
+        })
+        .await
+        .expect("DHT bootstrap should resolve dht.test and send to IPv4 address");
+
+        let lookups = network.lookups.lock().clone();
+        assert!(lookups.contains(&("dht.test".to_owned(), 6881)));
+        assert_eq!(
+            lookups
+                .iter()
+                .filter(|(host, _)| host == "v6only.test")
+                .count(),
+            1,
+            "IPv6-only bootstrap hostname must not retry: {lookups:?}"
+        );
+        assert!(sock.sent_targets.lock().iter().all(|addr| addr.is_ipv4()));
+
+        // Close the UDP socket and confirm the DHT worker exits without token cancellation.
+        drop(dht);
+        drop(network);
+        drop(sock);
+        recv_tx.send(Err(UdpError::Closed)).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sock_weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("DHT worker should exit cleanly when UDP socket closes");
+        assert!(!token.is_cancelled());
     }
 }

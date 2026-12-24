@@ -25,6 +25,7 @@ use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
+use librqbit_core::network::Network;
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -97,28 +98,37 @@ impl std::fmt::Debug for SupportedTracker {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum UdpTrackerResolveResult {
+pub(crate) enum UdpTrackerResolveResult {
     One(SocketAddr),
     Two(SocketAddrV4, SocketAddrV6),
 }
 
-async fn udp_tracker_to_socket_addrs(
+pub(crate) async fn udp_tracker_to_socket_addrs(
     host: url::Host<&str>,
     port: u16,
+    network: Option<&Arc<dyn Network>>,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
+    let allow_ipv6 = network.is_none_or(|network| network.supports_ipv6());
     let res = match host {
         url::Host::Domain(name) => {
             // Use the first IPv4 and the first IPv6 addresses only.
+            let addrs: Vec<SocketAddr> = match network {
+                Some(network) => network
+                    .resolve(name, port)
+                    .await
+                    .with_context(|| format!("error looking up hostname {name}"))?,
+                None => tokio::net::lookup_host((name, port))
+                    .await
+                    .with_context(|| format!("error looking up hostname {name}"))?
+                    .collect(),
+            };
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in tokio::net::lookup_host((name, port))
-                .await
-                .with_context(|| format!("error looking up hostname {name}"))?
-            {
+            for addr in addrs {
                 match (v4, v6, addr) {
                     (None, _, SocketAddr::V4(addr)) => v4 = Some(addr),
-                    (_, None, SocketAddr::V6(addr)) => v6 = Some(addr),
+                    (_, None, SocketAddr::V6(addr)) if allow_ipv6 => v6 = Some(addr),
                     _ => continue,
                 }
             }
@@ -331,6 +341,11 @@ impl TrackerComms {
             url.port().context("missing port")?,
         );
 
+        if matches!(host, url::Host::Ipv6(_)) && !client.supports_ipv6() {
+            debug!(%url, "skipping IPv6 UDP tracker (IPv6 unsupported)");
+            return Ok(());
+        }
+
         let mut sleep_interval: Option<Duration> = None;
         let mut prev_addrs: Option<UdpTrackerResolveResult> = None;
         loop {
@@ -341,7 +356,7 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                udp_tracker_to_socket_addrs(host.clone(), port, client.network())
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))

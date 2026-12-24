@@ -15,6 +15,15 @@ pub enum Error {
     #[error("error binding UDP socket: {0:#}")]
     Bind(#[source] Box<librqbit_dualstack_sockets::Error>),
 
+    #[error("error binding custom UDP socket: {0:#}")]
+    BindCustom(#[source] std::io::Error),
+
+    #[error("UDP socket closed")]
+    SocketClosed,
+
+    #[error("IPv6 is not supported by custom network")]
+    Ipv6Unsupported,
+
     #[error("bootstrapping failed")]
     BootstrapFailed,
 
