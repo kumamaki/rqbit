@@ -25,23 +25,37 @@ use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
+use librqbit_core::http::HttpClient;
 use librqbit_core::network::Network;
 
+#[cfg(feature = "default-http-client")]
 const MAX_HTTP_REDIRECTS: usize = 10;
 
-/// HTTP(S) client wrapper whose only GET entrypoint follows redirects hop-by-hop
-/// so each hop re-runs `reqwest`'s request setup (including `Proxy-Authorization`
-/// on cross-host plain-HTTP redirects, which `reqwest` 0.13's `FollowRedirect`
-/// strips without re-applying).
-#[derive(Clone)]
-pub struct HttpClient(reqwest::Client);
+/// Default `reqwest`-backed [`HttpClient`] implementation used when callers do
+/// not supply their own HTTP stack. Follows redirects hop-by-hop so `reqwest`
+/// 0.13 preserves `Proxy-Authorization` across cross-host plain-HTTP redirects
+/// when the inner client is built with `redirect::Policy::none()`.
+#[cfg(feature = "default-http-client")]
+#[derive(Clone, Debug)]
+pub struct ReqwestHttpClient(reqwest::Client);
 
-impl HttpClient {
+#[cfg(feature = "default-http-client")]
+impl ReqwestHttpClient {
     pub fn new(client: reqwest::Client) -> Self {
         Self(client)
     }
 
-    pub async fn get(&self, mut url: Url) -> anyhow::Result<reqwest::Response> {
+    pub fn via_proxy(proxy_url: &str) -> anyhow::Result<Self> {
+        let proxy = reqwest::Proxy::all(proxy_url)?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self(client))
+    }
+
+    async fn get_following_redirects(&self, mut url: Url) -> anyhow::Result<reqwest::Response> {
         for _ in 0..=MAX_HTTP_REDIRECTS {
             let response = self.0.get(url.clone()).send().await?;
             let is_redirect = matches!(
@@ -74,6 +88,23 @@ impl HttpClient {
     }
 }
 
+#[cfg(feature = "default-http-client")]
+impl HttpClient for ReqwestHttpClient {
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> librqbit_core::network::BoxFuture<'a, anyhow::Result<librqbit_core::http::HttpResponse>>
+    {
+        Box::pin(async move {
+            let parsed = Url::parse(url)?;
+            let response = self.get_following_redirects(parsed).await?;
+            let status = response.status().as_u16();
+            let body = response.bytes().await?;
+            Ok(librqbit_core::http::HttpResponse { status, body })
+        })
+    }
+}
+
 pub struct TrackerComms {
     info_hash: Id20,
     peer_id: Id20,
@@ -82,7 +113,7 @@ pub struct TrackerComms {
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
-    http_client: HttpClient,
+    http_client: Arc<dyn HttpClient>,
     key: u32,
 }
 
@@ -204,7 +235,7 @@ impl TrackerComms {
         stats: Box<dyn TorrentStatsProvider>,
         force_interval: Option<Duration>,
         announce_port: u16,
-        http_client: HttpClient,
+        http_client: Arc<dyn HttpClient>,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
@@ -347,11 +378,11 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self.http_client.get(url).await?;
-        if !response.status().is_success() {
-            anyhow::bail!("tracker responded with {:?}", response.status());
+        let response = self.http_client.get(url.as_str()).await?;
+        if !response.is_success() {
+            anyhow::bail!("tracker responded with HTTP {}", response.status);
         }
-        let bytes = response.bytes().await?;
+        let bytes = response.body;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {

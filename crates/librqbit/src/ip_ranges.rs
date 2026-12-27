@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use async_compression::tokio::bufread::GzipDecoder;
-use futures::TryStreamExt;
 use intervaltree::IntervalTree;
+use std::io::Cursor;
 use std::iter::empty;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
@@ -9,7 +9,6 @@ use std::path::Path;
 use std::str::FromStr;
 use tokio::io::{AsyncBufRead, AsyncRead};
 use tokio::{io::AsyncBufReadExt, io::BufReader};
-use tokio_util::io::StreamReader;
 use tracing::trace;
 use url::Url;
 
@@ -58,7 +57,10 @@ impl IpRanges {
         self.v4.len + self.v6.len
     }
 
-    pub async fn load_from_url(client: &tracker_comms::HttpClient, url: &str) -> Result<Self> {
+    pub async fn load_from_url(
+        client: &dyn librqbit_core::http::HttpClient,
+        url: &str,
+    ) -> Result<Self> {
         let parsed_url = Url::parse(url).context("failed to parse URL")?;
 
         if parsed_url.scheme() == "file" {
@@ -70,14 +72,14 @@ impl IpRanges {
         }
 
         let response = client
-            .get(parsed_url)
+            .get(parsed_url.as_str())
             .await
             .context("error fetching list")?;
-        if !response.status().is_success() {
-            anyhow::bail!("error fetching list: HTTP {}", response.status());
+        if !response.is_success() {
+            anyhow::bail!("error fetching list: HTTP {}", response.status);
         }
 
-        let mut reader = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
+        let mut reader = Cursor::new(response.body);
         let bl = Self::create_from_stream(&mut reader).await?;
         Ok(bl)
     }
@@ -270,11 +272,12 @@ mod tests {
         assert!(!list.has("2001:db9::1".parse().unwrap()));
     }
 
+    #[cfg(feature = "default-http-client")]
     #[ignore]
     #[tokio::test]
     async fn test_list_real_url() {
         setup_test_logging();
-        let client = tracker_comms::HttpClient::new(reqwest::Client::new());
+        let client = tracker_comms::ReqwestHttpClient::new(reqwest::Client::new());
         let _ = IpRanges::load_from_url(&client, "https://raw.githubusercontent.com/Naunter/BT_BlockLists/refs/heads/master/bt_blocklists.gz")
             .await
             .unwrap();

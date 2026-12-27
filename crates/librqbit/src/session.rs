@@ -117,7 +117,7 @@ pub struct Session {
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
-    http_client: tracker_comms::HttpClient,
+    http_client: Arc<dyn librqbit_core::http::HttpClient>,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -161,22 +161,18 @@ fn is_bare_info_hash(s: &str) -> bool {
 }
 
 async fn torrent_from_url(
-    http_client: &tracker_comms::HttpClient,
+    http_client: &dyn librqbit_core::http::HttpClient,
     url: &str,
 ) -> anyhow::Result<ParsedTorrentFile> {
     let parsed = url::Url::parse(url).context("invalid torrent URL")?;
     let response = http_client
-        .get(parsed)
+        .get(parsed.as_str())
         .await
         .context("error downloading torrent metadata")?;
-    if !response.status().is_success() {
-        bail!("GET {} returned {}", url, response.status())
+    if !response.is_success() {
+        bail!("GET {} returned HTTP {}", url, response.status)
     }
-    let b = response
-        .bytes()
-        .await
-        .with_context(|| format!("error reading response body from {url}"))?;
-    torrent_from_bytes(b).context("error decoding torrent")
+    torrent_from_bytes(response.body).context("error decoding torrent")
 }
 
 fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
@@ -422,24 +418,15 @@ impl Default for DhtSessionConfig {
     }
 }
 
-/// Custom network stack paired with the local HTTP proxy URL used by reqwest.
+/// Custom network stack paired with an injected HTTP(S) client.
 ///
 /// Pairing both fields guarantees a session cannot set a custom network
-/// without also confining HTTP(S) traffic (web trackers, `.torrent` URLs,
-/// blocklists, allowlists) to an explicit local `http` or `socks5h` loopback proxy.
+/// without also routing HTTP(S) traffic (web trackers, `.torrent` URLs,
+/// blocklists, allowlists) through the caller's HTTP stack.
+#[derive(Debug)]
 pub struct CustomNetworkOptions {
     pub network: Arc<dyn librqbit_core::network::Network>,
-    /// Must be an `http://` or `socks5h://` URL targeting a literal loopback IP and non-zero port.
-    pub http_proxy_url: String,
-}
-
-impl std::fmt::Debug for CustomNetworkOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CustomNetworkOptions")
-            .field("network", &self.network)
-            .field("http_proxy_url", &"<redacted>")
-            .finish()
-    }
+    pub http_client: Arc<dyn librqbit_core::http::HttpClient>,
 }
 
 /// Typed validation errors returned before any socket or lookup runs when
@@ -462,51 +449,37 @@ pub enum CustomNetworkConfigError {
     DhtPersistenceUnsupported,
     #[error("SessionPersistenceConfig::Postgres is not supported with a custom network")]
     PostgresPersistenceUnsupported,
+    #[error("SessionOptions::http_client must not be set alongside CustomNetworkOptions")]
+    DuplicateHttpClient,
+    #[error("SessionOptions::outbound_ip_filter is not supported with a custom network")]
+    OutboundIpFilterUnsupported,
+}
+
+/// Typed validation errors returned before any socket or lookup runs when
+/// [`SessionOptions::outbound_ip_filter`] is combined with incompatible options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OutboundIpFilterConfigError {
+    #[error("SessionOptions::http_client is required when outbound_ip_filter is set")]
+    MissingHttpClient,
     #[error(
-        "CustomNetworkOptions::http_proxy_url must use http or socks5h on a literal loopback IP with a non-zero port"
+        "SessionOptions::disable_local_service_discovery must be true when outbound_ip_filter is set"
     )]
-    InvalidHttpProxyUrl,
+    LocalServiceDiscoveryUnsupported,
+    #[error("SessionOptions::bind_device_name is not supported when outbound_ip_filter is set")]
+    BindDeviceUnsupported,
+    #[error("ConnectionOptions::proxy_url is not supported when outbound_ip_filter is set")]
+    ConnectProxyUrlUnsupported,
+    #[error("ConnectionOptions::enable_tcp must be true when outbound_ip_filter is set")]
+    TcpDisabled,
+    #[error("DhtSessionConfig::port is not supported when outbound_ip_filter is set")]
+    DhtPortUnsupported,
+    #[error("DhtSessionConfig::persistence is not supported when outbound_ip_filter is set")]
+    DhtPersistenceUnsupported,
+    #[error("SessionPersistenceConfig::Postgres is not supported when outbound_ip_filter is set")]
+    PostgresPersistenceUnsupported,
 }
 
-fn validate_custom_http_proxy(
-    http_proxy_url: &str,
-) -> Result<reqwest::Proxy, CustomNetworkConfigError> {
-    let parsed = url::Url::parse(http_proxy_url)
-        .map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)?;
-    if !matches!(parsed.scheme(), "http" | "socks5h") {
-        return Err(CustomNetworkConfigError::InvalidHttpProxyUrl);
-    }
-    let is_literal_loopback = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        // Non-special schemes like `socks5h` leave dotted-quad IPv4 literals as
-        // `Host::Domain` per the WHATWG URL spec, so parse strict IPv4 literals.
-        Some(url::Host::Domain(host)) => host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
-    };
-    if !is_literal_loopback
-        || !matches!(parsed.port(), Some(1..))
-        || !matches!(parsed.path(), "" | "/")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(CustomNetworkConfigError::InvalidHttpProxyUrl);
-    }
-    // `hyper-util`'s proxy matcher parses the configured URL as `http::Uri` and
-    // silently treats a parse failure as "no proxy". Reject anything `http::Uri`
-    // cannot parse up front so requests never bypass the proxy.
-    let _uri: http::Uri = http_proxy_url
-        .parse()
-        .map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)?;
-    reqwest::Proxy::all(http_proxy_url).map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)
-}
-
-fn validate_custom_network_options(
-    opts: &SessionOptions,
-    custom: &CustomNetworkOptions,
-) -> Result<reqwest::Proxy, CustomNetworkConfigError> {
+fn validate_custom_network_options(opts: &SessionOptions) -> Result<(), CustomNetworkConfigError> {
     // Exhaustively destructure SessionOptions so adding a new field fails to
     // compile until its interaction with a custom network is decided.
     let SessionOptions {
@@ -534,6 +507,8 @@ fn validate_custom_network_options(
         ipv4_only: _,
         client_name_and_version: _,
         network: _,
+        http_client,
+        outbound_ip_filter,
     } = opts;
 
     if listen.is_some() {
@@ -544,6 +519,12 @@ fn validate_custom_network_options(
     }
     if bind_device_name.is_some() {
         return Err(CustomNetworkConfigError::BindDeviceUnsupported);
+    }
+    if http_client.is_some() {
+        return Err(CustomNetworkConfigError::DuplicateHttpClient);
+    }
+    if outbound_ip_filter.is_some() {
+        return Err(CustomNetworkConfigError::OutboundIpFilterUnsupported);
     }
     if let Some(ConnectionOptions {
         proxy_url,
@@ -578,8 +559,87 @@ fn validate_custom_network_options(
             return Err(CustomNetworkConfigError::PostgresPersistenceUnsupported);
         }
     }
+    Ok(())
+}
 
-    validate_custom_http_proxy(&custom.http_proxy_url)
+fn validate_outbound_ip_filter_options(
+    opts: &SessionOptions,
+) -> Result<(), OutboundIpFilterConfigError> {
+    // Exhaustively destructure SessionOptions so adding a new field fails to
+    // compile until its interaction with outbound_ip_filter is decided.
+    let SessionOptions {
+        dht,
+        bind_device_name,
+        disable_trackers: _,
+        fastresume: _,
+        persistence,
+        peer_id: _,
+        // Inbound seeding listeners are intentionally allowed with outbound_ip_filter.
+        listen: _,
+        connect,
+        default_storage_factory: _,
+        cancellation_token: _,
+        concurrent_init_limit: _,
+        runtime_worker_threads: _,
+        root_span: _,
+        ratelimits: _,
+        blocklist_url: _,
+        allowlist_url: _,
+        trackers: _,
+        peer_limit: _,
+        #[cfg(feature = "disable-upload")]
+            disable_upload: _,
+        disable_local_service_discovery,
+        ipv4_only: _,
+        client_name_and_version: _,
+        network: _,
+        http_client,
+        outbound_ip_filter: _,
+    } = opts;
+
+    if http_client.is_none() {
+        return Err(OutboundIpFilterConfigError::MissingHttpClient);
+    }
+    if !*disable_local_service_discovery {
+        return Err(OutboundIpFilterConfigError::LocalServiceDiscoveryUnsupported);
+    }
+    if bind_device_name.is_some() {
+        return Err(OutboundIpFilterConfigError::BindDeviceUnsupported);
+    }
+    if let Some(ConnectionOptions {
+        proxy_url,
+        enable_tcp,
+        peer_opts: _,
+    }) = connect
+    {
+        if proxy_url.is_some() {
+            return Err(OutboundIpFilterConfigError::ConnectProxyUrlUnsupported);
+        }
+        if !*enable_tcp {
+            return Err(OutboundIpFilterConfigError::TcpDisabled);
+        }
+    }
+    if let Some(DhtSessionConfig {
+        bootstrap_addrs: _,
+        port,
+        persistence: dht_persistence,
+    }) = dht
+    {
+        if port.is_some() {
+            return Err(OutboundIpFilterConfigError::DhtPortUnsupported);
+        }
+        if dht_persistence.is_some() {
+            return Err(OutboundIpFilterConfigError::DhtPersistenceUnsupported);
+        }
+    }
+    match persistence {
+        None | Some(SessionPersistenceConfig::Json { .. }) => {}
+        #[cfg(feature = "postgres")]
+        Some(SessionPersistenceConfig::Postgres { .. }) => {
+            return Err(OutboundIpFilterConfigError::PostgresPersistenceUnsupported);
+        }
+    }
+    Ok(())
 }
 
 pub struct SessionOptions {
@@ -647,8 +707,16 @@ pub struct SessionOptions {
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
 
-    /// Custom network stack and local `socks5h` HTTP proxy.
+    /// Custom network stack and injected HTTP(S) client (e.g. WireGuard tunnel).
     pub network: Option<CustomNetworkOptions>,
+
+    /// Injected HTTP(S) client for non-custom-network sessions. Required when
+    /// `outbound_ip_filter` is set or the `default-http-client` feature is off.
+    pub http_client: Option<Arc<dyn librqbit_core::http::HttpClient>>,
+
+    /// Outbound IP predicate enforced on direct OS TCP/UDP/DNS dials while
+    /// keeping `SessionOptions::listen` seeding listeners enabled.
+    pub outbound_ip_filter: Option<librqbit_core::network::OutboundIpFilter>,
 }
 
 impl Default for SessionOptions {
@@ -678,6 +746,8 @@ impl Default for SessionOptions {
             ipv4_only: false,
             client_name_and_version: None,
             network: None,
+            http_client: None,
+            outbound_ip_filter: None,
         }
     }
 }
@@ -741,11 +811,23 @@ impl Session {
         mut opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
-            let custom_http_proxy = match opts.network.as_ref() {
-                Some(custom) => Some(validate_custom_network_options(&opts, custom)?),
-                None => None,
+            if opts.network.is_some() {
+                validate_custom_network_options(&opts)?;
+            } else if opts.outbound_ip_filter.is_some() {
+                validate_outbound_ip_filter_options(&opts)?;
+            }
+            let (custom_network, injected_http_client) = match opts.network.take() {
+                Some(custom) => (Some(custom.network), Some(custom.http_client)),
+                None => {
+                    let filtered_network = opts.outbound_ip_filter.take().map(|filter| {
+                        Arc::new(crate::filtered_network::FilteredOsNetwork::new(
+                            filter,
+                            opts.ipv4_only,
+                        )) as Arc<dyn librqbit_core::network::Network>
+                    });
+                    (filtered_network, opts.http_client.take())
+                }
             };
-            let custom_network = opts.network.take().map(|custom| custom.network);
             let ipv4_only = opts.ipv4_only
                 || custom_network
                     .as_ref()
@@ -885,33 +967,41 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let http_client = {
-                let builder = if let Some(proxy) = custom_http_proxy {
-                    reqwest::Client::builder()
-                        .no_proxy()
-                        .proxy(proxy)
-                        .redirect(reqwest::redirect::Policy::none())
-                } else if let Some(proxy_url) = proxy_url {
-                    let proxy = reqwest::Proxy::all(proxy_url)
-                        .context("error creating socks5 proxy for HTTP")?;
-                    reqwest::Client::builder().proxy(proxy)
+            let http_client: Arc<dyn librqbit_core::http::HttpClient> =
+                if let Some(client) = injected_http_client {
+                    client
                 } else {
-                    #[allow(unused_mut)]
-                    let mut b = reqwest::Client::builder();
-                    #[cfg(not(windows))]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.interface(bd);
-                    }
-                    b
-                };
+                    #[cfg(feature = "default-http-client")]
+                    {
+                        let builder = if let Some(proxy_url) = proxy_url {
+                            let proxy = reqwest::Proxy::all(proxy_url)
+                                .context("error creating socks5 proxy for HTTP")?;
+                            reqwest::Client::builder().proxy(proxy)
+                        } else {
+                            #[allow(unused_mut)]
+                            let mut b = reqwest::Client::builder();
+                            #[cfg(not(windows))]
+                            if let Some(bd) = opts.bind_device_name.as_ref() {
+                                b = b.interface(bd);
+                            }
+                            b
+                        };
 
-                tracker_comms::HttpClient::new(
-                    builder
-                        .user_agent(&client_name_and_version)
-                        .build()
-                        .context("error building HTTP(S) client")?,
-                )
-            };
+                        Arc::new(tracker_comms::ReqwestHttpClient::new(
+                            builder
+                                .user_agent(&client_name_and_version)
+                                .build()
+                                .context("error building HTTP(S) client")?,
+                        ))
+                    }
+                    #[cfg(not(feature = "default-http-client"))]
+                    {
+                        let _ = (&proxy_url, &opts.bind_device_name);
+                        anyhow::bail!(
+                            "SessionOptions::http_client is required when default-http-client feature is disabled"
+                        );
+                    }
+                };
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -928,7 +1018,7 @@ impl Session {
 
             let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
                 info!(url = blocklist_url, "loading p2p blocklist");
-                let bl = IpRanges::load_from_url(&http_client, &blocklist_url)
+                let bl = IpRanges::load_from_url(http_client.as_ref(), &blocklist_url)
                     .await
                     .with_context(|| format!("error reading blocklist from {blocklist_url}"))?;
                 info!(len = bl.len(), "loaded blocklist");
@@ -939,7 +1029,7 @@ impl Session {
 
             let allowlist = if let Some(allowlist_url) = opts.allowlist_url {
                 info!(url = allowlist_url, "loading p2p allowlist");
-                let al = IpRanges::load_from_url(&http_client, &allowlist_url)
+                let al = IpRanges::load_from_url(http_client.as_ref(), &allowlist_url)
                     .await
                     .with_context(|| format!("error reading allowlist from {allowlist_url}"))?;
                 info!(len = al.len(), "loaded allowlist");
@@ -1043,13 +1133,21 @@ impl Session {
                 if listen.enable_upnp_port_forwarding
                     && let Some(announce_port) = listen.announce_port
                 {
-                    info!(port = announce_port, "starting UPnP port forwarder");
-                    let bind_device = bind_device.clone();
-                    session.spawn(
-                        debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
-                        "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
-                    );
+                    #[cfg(feature = "upnp")]
+                    {
+                        info!(port = announce_port, "starting UPnP port forwarder");
+                        let bind_device = bind_device.clone();
+                        session.spawn(
+                            debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
+                            "upnp_forward",
+                            Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        );
+                    }
+                    #[cfg(not(feature = "upnp"))]
+                    {
+                        let _ = announce_port;
+                        warn!("UPnP port forwarding requested, but `upnp` feature is disabled");
+                    }
                 }
             }
 
@@ -1208,6 +1306,7 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "upnp")]
     async fn task_upnp_port_forwarder(
         port: u16,
         bind_device: Option<BindDevice>,
@@ -1322,7 +1421,7 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.http_client, &url).await?
+                            torrent_from_url(self.http_client.as_ref(), &url).await?
                         }
                         AddTorrent::Url(url) => {
                             bail!(

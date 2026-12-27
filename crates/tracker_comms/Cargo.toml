@@ -8,6 +8,10 @@ documentation = "https://docs.rs/librqbit-tracker-comms"
 repository = "https://github.com/ikatson/rqbit"
 readme = "README.md"
 
+[features]
+default = ["default-http-client"]
+default-http-client = ["dep:reqwest"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
 tokio.workspace = true
@@ -22,7 +26,7 @@ serde_derive.workspace = true
 urlencoding.workspace = true
 rand.workspace = true
 tracing.workspace = true
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json"], optional = true }
 bencode.workspace = true
 url.workspace = true
 parking_lot.workspace = true

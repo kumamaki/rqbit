@@ -12,22 +12,24 @@ readme = "README.md"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["default-tls", "http-api-client"]
+default = ["default-tls", "http-api-client", "default-http-client", "upnp"]
 
+default-http-client = ["dep:reqwest", "tracker_comms/default-http-client"]
+upnp = ["dep:librqbit-upnp"]
 tokio-console = ["console-subscriber", "tokio/tracing"]
 http-api = ["axum", "tower-http"]
-http-api-client = []
+http-api-client = ["default-http-client"]
 upnp-serve-adapter = ["upnp-serve"]
 webui = []
 timed_existence = []
 default-tls = [
-    "reqwest/default-tls",
+    "reqwest?/default-tls",
     "sha1w/sha1-crypto-hash",
     "librqbit-core/sha1-crypto-hash",
 ]
 miri = []
 prometheus = ["metrics-exporter-prometheus"]
-rust-tls = ["reqwest/rustls", "sha1w/sha1-ring", "librqbit-core/sha1-ring"]
+rust-tls = ["reqwest?/rustls", "sha1w/sha1-ring", "librqbit-core/sha1-ring"]
 storage_middleware = ["lru"]
 storage_examples = []
 tracing-subscriber-utils = ["tracing-subscriber"]
@@ -46,7 +48,7 @@ sqlx = { workspace = true, features = ["runtime-tokio", "macros", "postgres"], o
 home = { workspace = true, optional = true }
 
 bencode.workspace = true
-tracker_comms.workspace = true
+tracker_comms = { workspace = true, default-features = false }
 buffers.workspace = true
 librqbit-core.workspace = true
 librqbit-lsd.workspace = true
@@ -54,7 +56,7 @@ clone_to_owned.workspace = true
 peer_binary_protocol.workspace = true
 sha1w.workspace = true
 dht.workspace = true
-librqbit-upnp.workspace = true
+librqbit-upnp = { workspace = true, optional = true }
 upnp-serve = { workspace = true, optional = true }
 
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "io-util"] }
@@ -71,7 +73,7 @@ anyhow.workspace = true
 itertools.workspace = true
 http.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["json", "socks", "stream"] }
+reqwest = { workspace = true, features = ["json", "socks", "stream"], optional = true }
 urlencoding.workspace = true
 byteorder.workspace = true
 bitvec.workspace = true
@@ -82,7 +84,7 @@ rand.workspace = true
 tracing-subscriber = { workspace = true, features = ["json", "fmt", "env-filter"], optional = true }
 uuid = { workspace = true, features = ["v4"] }
 futures.workspace = true
-url = { workspace = true, features = ["serde"] }
+url = { workspace = true, features = ["std", "serde"] }
 hex.workspace = true
 backon.workspace = true
 dashmap.workspace = true

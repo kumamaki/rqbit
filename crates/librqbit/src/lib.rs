@@ -51,6 +51,7 @@ mod dht_utils;
 mod error;
 pub mod file_info;
 mod file_ops;
+mod filtered_network;
 #[cfg(feature = "http-api")]
 pub mod http_api;
 #[cfg(feature = "http-api-client")]
@@ -88,20 +89,23 @@ pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};
 pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_torrent};
 pub use dht;
+pub use librqbit_core::http;
 pub use librqbit_core::network;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, CustomNetworkConfigError,
-    CustomNetworkOptions, DhtSessionConfig, ListOnlyResponse, SUPPORTED_SCHEMES, Session,
-    SessionOptions, SessionPersistenceConfig,
+    CustomNetworkOptions, DhtSessionConfig, ListOnlyResponse, OutboundIpFilterConfigError,
+    SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
     TorrentStatsState,
 };
+#[cfg(feature = "default-http-client")]
+pub use tracker_comms::ReqwestHttpClient;
 pub use type_aliases::FileInfos;
 
 pub use buffers::*;

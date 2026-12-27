@@ -771,6 +771,20 @@ mod tests {
         let client = UdpTrackerClient::new_with_network(token.clone(), net)
             .await
             .unwrap();
+        #[derive(Debug)]
+        struct NoopHttpClient;
+        impl librqbit_core::http::HttpClient for NoopHttpClient {
+            fn get<'a>(
+                &'a self,
+                _url: &'a str,
+            ) -> librqbit_core::network::BoxFuture<
+                'a,
+                anyhow::Result<librqbit_core::http::HttpResponse>,
+            > {
+                Box::pin(async { anyhow::bail!("unexpected HTTP request in UDP test") })
+            }
+        }
+
         let mut stream = crate::TrackerComms::start(
             Id20::default(),
             Id20::default(),
@@ -778,7 +792,7 @@ mod tests {
             Box::new(()),
             None,
             6881,
-            crate::HttpClient::new(reqwest::Client::new()),
+            Arc::new(NoopHttpClient),
             client,
         )
         .unwrap();

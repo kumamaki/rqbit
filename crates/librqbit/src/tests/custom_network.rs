@@ -10,6 +10,7 @@ use std::{
 };
 
 use bencode::{ByteBufOwned, bencode_serialize_to_writer};
+use librqbit_core::http::{HttpClient, HttpResponse};
 use librqbit_core::network::{
     BoxAsyncStream, BoxFuture, Network, UdpError, UdpSocket as CustomUdpSocket,
 };
@@ -20,10 +21,22 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 
 use crate::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, CustomNetworkConfigError,
-    CustomNetworkOptions, DhtSessionConfig, ListenerMode, ListenerOptions, Session, SessionOptions,
-    SessionPersistenceConfig, create_torrent, spawn_utils::BlockingSpawner,
-    tests::test_util::create_default_random_dir_with_torrents,
+    CustomNetworkOptions, DhtSessionConfig, ListenerMode, ListenerOptions,
+    OutboundIpFilterConfigError, Session, SessionOptions, SessionPersistenceConfig, create_torrent,
+    spawn_utils::BlockingSpawner, tests::test_util::create_default_random_dir_with_torrents,
 };
+
+#[derive(Debug, Default)]
+struct RecordingHttpClient {
+    urls: Mutex<Vec<String>>,
+}
+
+impl HttpClient for RecordingHttpClient {
+    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, anyhow::Result<HttpResponse>> {
+        self.urls.lock().push(url.to_owned());
+        Box::pin(async { anyhow::bail!("stub http client refused request") })
+    }
+}
 
 #[derive(Debug, Default)]
 struct CountingNetwork {
@@ -78,41 +91,28 @@ impl Network for CountingNetwork {
     }
 }
 
-fn valid_custom_session_opts(network: Arc<dyn Network>, http_proxy_url: &str) -> SessionOptions {
+fn valid_custom_session_opts(
+    network: Arc<dyn Network>,
+    http_client: Arc<dyn HttpClient>,
+) -> SessionOptions {
     SessionOptions {
         dht: None,
         disable_local_service_discovery: true,
         network: Some(CustomNetworkOptions {
             network,
-            http_proxy_url: http_proxy_url.to_owned(),
+            http_client,
         }),
         ..Default::default()
     }
 }
 
 #[tokio::test]
-async fn test_custom_network_refusals_before_opening_anything() {
-    let secret = "s3cr3t-passw0rd";
-    let valid_proxy = format!("socks5h://pulli:{secret}@127.0.0.1:1080");
-
-    let debug_redaction = CustomNetworkOptions {
-        network: Arc::new(CountingNetwork::default()),
-        http_proxy_url: valid_proxy.clone(),
-    };
-    let debug_str = format!("{debug_redaction:?}");
-    assert!(
-        debug_str.contains("CountingNetwork")
-            && !debug_str.contains(secret)
-            && !debug_str.contains("127.0.0.1"),
-        "Debug output should print network and redact proxy URL: {debug_str}"
-    );
-
+async fn test_custom_network_and_ip_filter_refusals_before_opening_anything() {
     type Mutator = Box<dyn FnOnce(&mut SessionOptions)>;
     #[allow(unused_mut)]
-    let mut cases: Vec<(&str, String, CustomNetworkConfigError, Mutator)> = vec![
+    let mut cases: Vec<(&str, CustomNetworkConfigError, Mutator)> = vec![
         (
             "listen",
-            valid_proxy.clone(),
             CustomNetworkConfigError::ListenerUnsupported,
             Box::new(|opts| {
                 opts.listen = Some(ListenerOptions {
@@ -124,7 +124,6 @@ async fn test_custom_network_refusals_before_opening_anything() {
         ),
         (
             "lsd_enabled",
-            valid_proxy.clone(),
             CustomNetworkConfigError::LocalServiceDiscoveryUnsupported,
             Box::new(|opts| {
                 opts.disable_local_service_discovery = false;
@@ -132,15 +131,27 @@ async fn test_custom_network_refusals_before_opening_anything() {
         ),
         (
             "bind_device_name",
-            valid_proxy.clone(),
             CustomNetworkConfigError::BindDeviceUnsupported,
             Box::new(|opts| {
                 opts.bind_device_name = Some("lo0".to_owned());
             }),
         ),
         (
+            "duplicate_http_client",
+            CustomNetworkConfigError::DuplicateHttpClient,
+            Box::new(|opts| {
+                opts.http_client = Some(Arc::new(RecordingHttpClient::default()));
+            }),
+        ),
+        (
+            "outbound_ip_filter",
+            CustomNetworkConfigError::OutboundIpFilterUnsupported,
+            Box::new(|opts| {
+                opts.outbound_ip_filter = Some(Arc::new(|_| true));
+            }),
+        ),
+        (
             "connect_proxy_url",
-            valid_proxy.clone(),
             CustomNetworkConfigError::ConnectProxyUrlUnsupported,
             Box::new(|opts| {
                 opts.connect = Some(ConnectionOptions {
@@ -151,7 +162,6 @@ async fn test_custom_network_refusals_before_opening_anything() {
         ),
         (
             "connect_tcp_disabled",
-            valid_proxy.clone(),
             CustomNetworkConfigError::TcpDisabled,
             Box::new(|opts| {
                 opts.connect = Some(ConnectionOptions {
@@ -162,7 +172,6 @@ async fn test_custom_network_refusals_before_opening_anything() {
         ),
         (
             "dht_port",
-            valid_proxy.clone(),
             CustomNetworkConfigError::DhtPortUnsupported,
             Box::new(|opts| {
                 opts.dht = Some(DhtSessionConfig {
@@ -174,7 +183,6 @@ async fn test_custom_network_refusals_before_opening_anything() {
         ),
         (
             "dht_persistence",
-            valid_proxy.clone(),
             CustomNetworkConfigError::DhtPersistenceUnsupported,
             Box::new(|opts| {
                 opts.dht = Some(DhtSessionConfig {
@@ -183,96 +191,11 @@ async fn test_custom_network_refusals_before_opening_anything() {
                 });
             }),
         ),
-        (
-            "proxy_socks5_not_socks5h",
-            format!("socks5://pulli:{secret}@127.0.0.1:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_https_scheme",
-            format!("https://pulli:{secret}@127.0.0.1:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_http_localhost_domain",
-            format!("http://pulli:{secret}@localhost:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_http_non_loopback_ip",
-            format!("http://pulli:{secret}@192.0.2.1:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_http_missing_port",
-            format!("http://pulli:{secret}@127.0.0.1"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_http_zero_port",
-            format!("http://pulli:{secret}@127.0.0.1:0"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_localhost_domain",
-            format!("socks5h://pulli:{secret}@localhost:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_non_loopback_ip",
-            format!("socks5h://pulli:{secret}@192.0.2.1:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_zero_port",
-            format!("socks5h://pulli:{secret}@127.0.0.1:0"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_non_empty_path",
-            format!("socks5h://pulli:{secret}@127.0.0.1:1080/extra"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_query",
-            format!("socks5h://pulli:{secret}@127.0.0.1:1080?x=1"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_fragment",
-            format!("socks5h://pulli:{secret}@127.0.0.1:1080#frag"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_invalid_http_uri_char",
-            format!("socks5h://pulli:{secret}^bad@127.0.0.1:1080"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
-        (
-            "proxy_unparseable",
-            format!("not-a-url-{secret}"),
-            CustomNetworkConfigError::InvalidHttpProxyUrl,
-            Box::new(|_| {}),
-        ),
     ];
 
     #[cfg(feature = "postgres")]
     cases.push((
         "postgres_persistence",
-        valid_proxy.clone(),
         CustomNetworkConfigError::PostgresPersistenceUnsupported,
         Box::new(|opts| {
             opts.persistence = Some(SessionPersistenceConfig::Postgres {
@@ -283,9 +206,10 @@ async fn test_custom_network_refusals_before_opening_anything() {
 
     let out_dir = TempDir::with_prefix("rqbit_custom_net_refusal").unwrap();
 
-    for (label, proxy_url, expected, mutate) in cases {
+    for (label, expected, mutate) in cases {
         let net = Arc::new(CountingNetwork::default());
-        let mut opts = valid_custom_session_opts(net.clone(), &proxy_url);
+        let http = Arc::new(RecordingHttpClient::default());
+        let mut opts = valid_custom_session_opts(net.clone(), http.clone());
         mutate(&mut opts);
 
         let err = match Session::new_with_opts(out_dir.path().to_path_buf(), opts).await {
@@ -294,12 +218,94 @@ async fn test_custom_network_refusals_before_opening_anything() {
         };
         let typed = err.downcast_ref::<CustomNetworkConfigError>();
         assert_eq!(typed, Some(&expected), "{label}: unexpected error: {err:#}");
-        let rendered = format!("{err:#} {err:?}");
-        assert!(
-            !rendered.contains(secret),
-            "{label}: proxy password leaked into error: {rendered}"
-        );
         net.assert_untouched(label);
+        assert!(http.urls.lock().is_empty(), "{label}: http client touched");
+    }
+
+    // OutboundIpFilter refusals (notice `listen` IS allowed and tested below).
+    let filter_cases: Vec<(&str, OutboundIpFilterConfigError, Mutator)> = vec![
+        (
+            "filter_missing_http_client",
+            OutboundIpFilterConfigError::MissingHttpClient,
+            Box::new(|opts| {
+                opts.http_client = None;
+            }),
+        ),
+        (
+            "filter_lsd_enabled",
+            OutboundIpFilterConfigError::LocalServiceDiscoveryUnsupported,
+            Box::new(|opts| {
+                opts.disable_local_service_discovery = false;
+            }),
+        ),
+        (
+            "filter_bind_device_name",
+            OutboundIpFilterConfigError::BindDeviceUnsupported,
+            Box::new(|opts| {
+                opts.bind_device_name = Some("lo0".to_owned());
+            }),
+        ),
+        (
+            "filter_connect_proxy_url",
+            OutboundIpFilterConfigError::ConnectProxyUrlUnsupported,
+            Box::new(|opts| {
+                opts.connect = Some(ConnectionOptions {
+                    proxy_url: Some("socks5h://127.0.0.1:1080".to_owned()),
+                    ..Default::default()
+                });
+            }),
+        ),
+        (
+            "filter_connect_tcp_disabled",
+            OutboundIpFilterConfigError::TcpDisabled,
+            Box::new(|opts| {
+                opts.connect = Some(ConnectionOptions {
+                    enable_tcp: false,
+                    ..Default::default()
+                });
+            }),
+        ),
+        (
+            "filter_dht_port",
+            OutboundIpFilterConfigError::DhtPortUnsupported,
+            Box::new(|opts| {
+                opts.dht = Some(DhtSessionConfig {
+                    port: Some(6881),
+                    persistence: None,
+                    ..Default::default()
+                });
+            }),
+        ),
+        (
+            "filter_dht_persistence",
+            OutboundIpFilterConfigError::DhtPersistenceUnsupported,
+            Box::new(|opts| {
+                opts.dht = Some(DhtSessionConfig {
+                    persistence: Some(dht::DhtPersistenceConfig::default()),
+                    ..Default::default()
+                });
+            }),
+        ),
+    ];
+
+    for (label, expected, mutate) in filter_cases {
+        let mut opts = SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            http_client: Some(Arc::new(RecordingHttpClient::default())),
+            outbound_ip_filter: Some(Arc::new(|_| true)),
+            ..Default::default()
+        };
+        mutate(&mut opts);
+        let err = match Session::new_with_opts(out_dir.path().to_path_buf(), opts).await {
+            Ok(_) => panic!("{label}: expected refusal"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.downcast_ref::<OutboundIpFilterConfigError>(),
+            Some(&expected),
+            "{label}: unexpected error: {err:#}"
+        );
     }
 }
 
@@ -576,11 +582,10 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
 
     let seeder_addr = seeder.listen_addr().unwrap();
 
-    // Mock loopback UDP tracker, mock DHT node, and a local TCP listener acting as our socks5h proxy endpoint.
+    // Mock loopback UDP tracker, mock DHT node, and an injected HttpClient.
     let (tracker_addr, tracker_task) = spawn_mock_udp_tracker(seeder_addr).await;
     let (dht_addr, dht_task) = spawn_mock_dht_node(seeder_addr).await;
-    let fake_proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let fake_proxy_port = fake_proxy_listener.local_addr().unwrap().port();
+    let recording_http = Arc::new(RecordingHttpClient::default());
 
     let mut dns = HashMap::new();
     dns.insert(
@@ -633,7 +638,7 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
             ]),
             network: Some(CustomNetworkOptions {
                 network: fake_network.clone(),
-                http_proxy_url: format!("http://pulli:secret@127.0.0.1:{fake_proxy_port}"),
+                http_client: recording_http.clone(),
             }),
             ..Default::default()
         },
@@ -641,50 +646,7 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     .await
     .unwrap();
 
-    // Verify HTTP traffic (e.g. .torrent URL fetch) dials the configured loopback HTTP proxy
-    // on both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) literal loopback URLs without local DNS,
-    // and keeps `Proxy-Authorization` across cross-host plain-HTTP redirects.
-    let proxy_accept = tokio::spawn(async move {
-        let (mut stream, _) = fake_proxy_listener.accept().await.unwrap();
-        let mut req = [0u8; 512];
-        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut req)
-            .await
-            .unwrap();
-        let text = std::str::from_utf8(&req[..n]).unwrap_or("");
-        assert!(
-            text.starts_with("GET http://unreachable.invalid/a.torrent HTTP/1.1"),
-            "expected HTTP proxy request line, got: {text:?}"
-        );
-        assert!(
-            text.to_ascii_lowercase()
-                .contains("proxy-authorization: basic "),
-            "expected Basic Proxy-Authorization header on hop 1, got: {text:?}"
-        );
-        tokio::io::AsyncWriteExt::write_all(
-            &mut stream,
-            b"HTTP/1.1 302 Found\r\nLocation: http://other-host.invalid/b.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        drop(stream);
-
-        let (mut hop2, _) = fake_proxy_listener.accept().await.unwrap();
-        let mut req2 = [0u8; 512];
-        let n2 = tokio::io::AsyncReadExt::read(&mut hop2, &mut req2)
-            .await
-            .unwrap();
-        let text2 = std::str::from_utf8(&req2[..n2]).unwrap_or("");
-        assert!(
-            text2.starts_with("GET http://other-host.invalid/b.torrent HTTP/1.1"),
-            "expected redirected HTTP proxy request line, got: {text2:?}"
-        );
-        assert!(
-            text2
-                .to_ascii_lowercase()
-                .contains("proxy-authorization: basic "),
-            "expected Basic Proxy-Authorization header on cross-host redirect hop, got: {text2:?}"
-        );
-    });
+    // Verify HTTP traffic (.torrent URL fetch) routes exclusively through the injected HttpClient.
     let http_err = client
         .add_torrent(
             AddTorrent::from_url("http://unreachable.invalid/a.torrent"),
@@ -692,55 +654,10 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
         )
         .await;
     assert!(http_err.is_err());
-    tokio::time::timeout(Duration::from_secs(5), proxy_accept)
-        .await
-        .expect("HTTP request did not connect to configured IPv4 http proxy")
-        .unwrap();
-
-    // Also prove `http://user:password@[::1]:port` actually reaches the IPv6 loopback proxy.
-    let fake_v6_proxy = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let fake_v6_port = fake_v6_proxy.local_addr().unwrap().port();
-    let v6_client_dir = TempDir::with_prefix("rqbit_cn_v6_proxy").unwrap();
-    let v6_client = Session::new_with_opts(
-        v6_client_dir.path().to_path_buf(),
-        SessionOptions {
-            dht: None,
-            disable_local_service_discovery: true,
-            network: Some(CustomNetworkOptions {
-                network: fake_network.clone(),
-                http_proxy_url: format!("http://pulli:secret@[::1]:{fake_v6_port}"),
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let v6_accept = tokio::spawn(async move {
-        let (mut stream, _) = fake_v6_proxy.accept().await.unwrap();
-        let mut req = [0u8; 512];
-        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut req)
-            .await
-            .unwrap();
-        let text = std::str::from_utf8(&req[..n]).unwrap_or("");
-        assert!(
-            text.starts_with("GET http://unreachable.invalid/b.torrent HTTP/1.1"),
-            "expected HTTP proxy request line on [::1], got: {text:?}"
-        );
-    });
-    let v6_http_err = v6_client
-        .add_torrent(
-            AddTorrent::from_url("http://unreachable.invalid/b.torrent"),
-            None,
-        )
-        .await;
-    assert!(v6_http_err.is_err());
-    tokio::time::timeout(Duration::from_secs(5), v6_accept)
-        .await
-        .expect("HTTP request did not connect to configured [::1] http proxy")
-        .unwrap();
-    v6_client.stop().await;
+    assert_eq!(
+        recording_http.urls.lock().as_slice(),
+        &["http://unreachable.invalid/a.torrent"]
+    );
 
     // Download the torrent using only peers discovered via the fake network (no initial_peers).
     let handle = client
@@ -806,4 +723,70 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     dht_task.abort();
     seeder.stop().await;
     client.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_outbound_ip_filter_allows_listener_and_blocks_disallowed_targets() {
+    let blocked_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let blocked_tcp_addr = blocked_tcp.local_addr().unwrap();
+    let blocked_udp = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let blocked_udp_addr = blocked_udp.local_addr().unwrap();
+
+    let out_dir = TempDir::with_prefix("rqbit_ip_filter").unwrap();
+    let blocked_http = Arc::new(RecordingHttpClient::default());
+    let session = Session::new_with_opts(
+        out_dir.path().to_path_buf(),
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            http_client: Some(blocked_http.clone()),
+            // Deny all loopback IPs (simulates AddressPolicy::Strict).
+            outbound_ip_filter: Some(Arc::new(|ip| !ip.is_loopback())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seeding listener binds normally alongside outbound_ip_filter.
+    assert!(session.listen_addr().is_some());
+
+    // Direct TCP dial to loopback is refused by FilteredOsNetwork before touching the socket.
+    assert!(session.connector.connect(blocked_tcp_addr).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), blocked_tcp.accept())
+            .await
+            .is_err(),
+        "blocked loopback TCP listener must receive zero connections"
+    );
+
+    // FilteredOsNetwork blocks UDP sends and DNS lookups resolving to loopback.
+    let net =
+        crate::filtered_network::FilteredOsNetwork::new(Arc::new(|ip| !ip.is_loopback()), false);
+    let sock = net.bind_udp().await.unwrap();
+    let udp_err = sock.send_to(b"probe", blocked_udp_addr).await.unwrap_err();
+    assert!(
+        matches!(udp_err, UdpError::Datagram(ref e) if e.kind() == io::ErrorKind::PermissionDenied)
+    );
+    let mut recv_buf = [0u8; 16];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            blocked_udp.recv_from(&mut recv_buf)
+        )
+        .await
+        .is_err(),
+        "blocked loopback UDP socket must receive zero datagrams"
+    );
+    let dns_err = net.resolve("localhost", 80).await.unwrap_err();
+    assert_eq!(dns_err.kind(), io::ErrorKind::PermissionDenied);
+
+    session.stop().await;
 }

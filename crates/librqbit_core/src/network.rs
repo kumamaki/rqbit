@@ -1,6 +1,16 @@
-use std::{future::Future, io, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Outbound IP predicate (`true` = allowed, `false` = blocked) enforced on
+/// direct OS TCP/UDP/DNS dials when configured on `SessionOptions`.
+pub type OutboundIpFilter = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 /// Combined async read/write stream usable behind a trait object.
 pub trait AsyncReadWrite: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}

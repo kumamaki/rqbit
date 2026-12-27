@@ -3,6 +3,7 @@ pub mod constants;
 pub mod directories;
 mod error;
 pub mod hash_id;
+pub mod http;
 pub mod lengths;
 pub mod magnet;
 pub mod network;
