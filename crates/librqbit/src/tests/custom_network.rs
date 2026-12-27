@@ -642,7 +642,8 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     .unwrap();
 
     // Verify HTTP traffic (e.g. .torrent URL fetch) dials the configured loopback HTTP proxy
-    // on both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) literal loopback URLs without local DNS.
+    // on both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) literal loopback URLs without local DNS,
+    // and keeps `Proxy-Authorization` across cross-host plain-HTTP redirects.
     let proxy_accept = tokio::spawn(async move {
         let (mut stream, _) = fake_proxy_listener.accept().await.unwrap();
         let mut req = [0u8; 512];
@@ -657,7 +658,31 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
         assert!(
             text.to_ascii_lowercase()
                 .contains("proxy-authorization: basic "),
-            "expected Basic Proxy-Authorization header, got: {text:?}"
+            "expected Basic Proxy-Authorization header on hop 1, got: {text:?}"
+        );
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"HTTP/1.1 302 Found\r\nLocation: http://other-host.invalid/b.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(stream);
+
+        let (mut hop2, _) = fake_proxy_listener.accept().await.unwrap();
+        let mut req2 = [0u8; 512];
+        let n2 = tokio::io::AsyncReadExt::read(&mut hop2, &mut req2)
+            .await
+            .unwrap();
+        let text2 = std::str::from_utf8(&req2[..n2]).unwrap_or("");
+        assert!(
+            text2.starts_with("GET http://other-host.invalid/b.torrent HTTP/1.1"),
+            "expected redirected HTTP proxy request line, got: {text2:?}"
+        );
+        assert!(
+            text2
+                .to_ascii_lowercase()
+                .contains("proxy-authorization: basic "),
+            "expected Basic Proxy-Authorization header on cross-host redirect hop, got: {text2:?}"
         );
     });
     let http_err = client

@@ -164,9 +164,8 @@ async fn torrent_from_url(
     reqwest_client: &reqwest::Client,
     url: &str,
 ) -> anyhow::Result<ParsedTorrentFile> {
-    let response = reqwest_client
-        .get(url)
-        .send()
+    let parsed = url::Url::parse(url).context("invalid torrent URL")?;
+    let response = tracker_comms::get_following_redirects(reqwest_client, parsed)
         .await
         .context("error downloading torrent metadata")?;
     if !response.status().is_success() {
@@ -887,7 +886,10 @@ impl Session {
 
             let reqwest_client = {
                 let builder = if let Some(proxy) = custom_http_proxy {
-                    reqwest::Client::builder().no_proxy().proxy(proxy)
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .proxy(proxy)
+                        .redirect(reqwest::redirect::Policy::none())
                 } else if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;

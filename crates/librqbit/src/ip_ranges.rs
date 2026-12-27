@@ -69,9 +69,7 @@ impl IpRanges {
             return Self::load_from_file(path).await;
         }
 
-        let response = client
-            .get(parsed_url)
-            .send()
+        let response = tracker_comms::get_following_redirects(client, parsed_url)
             .await
             .context("error fetching list")?;
         if !response.status().is_success() {
