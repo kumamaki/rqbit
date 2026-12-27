@@ -16,8 +16,9 @@ use crate::{
     api::TorrentIdOrHash,
     bitv::BitV,
     bitv_factory::BitVFactory,
-    chunk_tracker::{ChunkTracker, compute_selected_pieces},
+    chunk_tracker::ChunkTracker,
     file_ops::FileOps,
+    piece_picking::{FilePriority, FilePrioritySet},
     type_aliases::{BF, FileStorage},
 };
 
@@ -29,7 +30,7 @@ pub struct TorrentStateInitializing {
     pub(crate) files: FileStorage,
     pub(crate) shared: Arc<ManagedTorrentShared>,
     pub(crate) metadata: Arc<TorrentMetadata>,
-    pub(crate) only_files: Option<Vec<usize>>,
+    pub(crate) priorities: FilePrioritySet,
     pub(crate) checked_bytes: AtomicU64,
     pause_requested: AtomicBool,
     check_running: AtomicBool,
@@ -37,17 +38,17 @@ pub struct TorrentStateInitializing {
 }
 
 impl TorrentStateInitializing {
-    pub fn new(
+    pub(crate) fn new(
         shared: Arc<ManagedTorrentShared>,
         metadata: Arc<TorrentMetadata>,
-        only_files: Option<Vec<usize>>,
+        priorities: FilePrioritySet,
         files: FileStorage,
         previously_errored: bool,
     ) -> Self {
         Self {
             shared,
             metadata,
-            only_files,
+            priorities,
             files,
             checked_bytes: AtomicU64::new(0),
             pause_requested: AtomicBool::new(false),
@@ -228,20 +229,13 @@ impl TorrentStateInitializing {
             }
         };
 
-        let selected_pieces = compute_selected_pieces(
-            self.metadata.lengths(),
-            |idx| {
-                self.only_files
-                    .as_ref()
-                    .map(|o| o.contains(&idx))
-                    .unwrap_or(true)
-            },
-            &self.metadata.file_infos,
-        );
+        let piece_priorities = self
+            .priorities
+            .derive_piece_priorities(self.metadata.lengths(), &self.metadata.file_infos);
 
         let chunk_tracker = ChunkTracker::new(
             have_pieces.into_dyn(),
-            selected_pieces,
+            piece_priorities,
             *self.metadata.lengths(),
             &self.metadata.file_infos,
         )
@@ -263,10 +257,11 @@ impl TorrentStateInitializing {
             .block_in_place_with_semaphore(|| {
                 for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
                     if self
-                        .only_files
-                        .as_ref()
-                        .map(|v| v.contains(&idx))
-                        .unwrap_or(true)
+                        .priorities
+                        .as_slice()
+                        .get(idx)
+                        .copied()
+                        .is_some_and(FilePriority::is_wanted)
                     {
                         let now = Instant::now();
                         if fi.attrs.padding {

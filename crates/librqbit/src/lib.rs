@@ -64,6 +64,7 @@ mod listen;
 mod merge_streams;
 mod peer_connection;
 mod peer_info_reader;
+mod piece_picking;
 mod piece_tracker;
 mod read_buf;
 mod session;
@@ -94,6 +95,7 @@ pub use librqbit_core::network;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
+pub use piece_picking::{FilePriority, PieceOrder};
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, CustomNetworkConfigError,
     CustomNetworkOptions, DhtSessionConfig, ListOnlyResponse, OutboundIpFilterConfigError,

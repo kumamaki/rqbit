@@ -6,6 +6,7 @@ use parking_lot::RwLock;
 
 use crate::{
     Error,
+    piece_picking::PieceAvailability,
     torrent_state::utils::{TimedExistence, atomic_inc},
     type_aliases::{BF, PeerHandle},
 };
@@ -16,6 +17,11 @@ use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
 
 pub mod stats;
 
+pub(crate) enum RecordHaveResult {
+    Updated { is_seeder: bool },
+    OutOfRange,
+}
+
 pub(crate) struct PeerStates {
     pub session_stats: Arc<AggregatePeerStatsAtomic>,
 
@@ -23,6 +29,7 @@ pub(crate) struct PeerStates {
     pub live_outgoing_peers: RwLock<HashSet<PeerHandle>>,
     pub stats: AggregatePeerStatsAtomic,
     pub states: DashMap<PeerHandle, Peer>,
+    pub availability: PieceAvailability,
 }
 
 impl Drop for PeerStates {
@@ -88,6 +95,9 @@ impl PeerStates {
         let s = p.get_state();
         self.stats.dec(s);
         self.session_stats.dec(s);
+        if let PeerState::Live(live) = s {
+            self.forget_availability(live);
+        }
 
         Some(p)
     }
@@ -111,6 +121,32 @@ impl PeerStates {
         })
     }
 
+    pub(crate) fn count_availability(&self, live: &mut LivePeerState, total_pieces: usize) {
+        if total_pieces > 0 && live.has_full_torrent(total_pieces) {
+            self.availability.add_seed();
+            live.counted_as_seed = true;
+        } else {
+            self.availability.add_pieces(&live.bitfield);
+            live.counted_as_seed = false;
+        }
+    }
+
+    pub(crate) fn forget_availability(&self, live: &LivePeerState) {
+        if live.counted_as_seed {
+            self.availability.remove_seed();
+        } else if !live.bitfield.is_empty() {
+            self.availability.remove_pieces(&live.bitfield);
+        }
+    }
+
+    fn apply_bitfield(&self, live: &mut LivePeerState, bitfield: BF, total_pieces: usize) {
+        self.forget_availability(live);
+        live.bitfield = bitfield;
+        self.count_availability(live, total_pieces);
+        self.update_seeder_flag(live, total_pieces);
+    }
+
+    #[cfg(test)]
     pub fn update_bitfield(
         &self,
         handle: PeerHandle,
@@ -118,9 +154,57 @@ impl PeerStates {
         total_pieces: usize,
     ) -> Option<()> {
         self.with_live_mut(handle, "update_bitfield", |live| {
-            live.bitfield = bitfield;
-            self.update_seeder_flag(live, total_pieces);
+            self.apply_bitfield(live, bitfield, total_pieces);
         })
+    }
+
+    pub fn update_bitfield_for_tx(
+        &self,
+        handle: PeerHandle,
+        tx: &PeerTx,
+        bitfield: BF,
+        total_pieces: usize,
+    ) -> Option<()> {
+        self.with_live_mut(handle, "update_bitfield", |live| {
+            if !live.tx.same_channel(tx) {
+                return None;
+            }
+            self.apply_bitfield(live, bitfield, total_pieces);
+            Some(())
+        })
+        .flatten()
+    }
+
+    pub fn record_have_for_tx(
+        &self,
+        handle: PeerHandle,
+        tx: &PeerTx,
+        have: usize,
+        bitfield_bytes: usize,
+        total_pieces: usize,
+    ) -> Option<RecordHaveResult> {
+        self.with_live_mut(handle, "on_have", |live| {
+            if !live.tx.same_channel(tx) {
+                return None;
+            }
+            if have >= total_pieces {
+                return Some(RecordHaveResult::OutOfRange);
+            }
+            // If bitfield wasn't allocated yet, let's do it. Some clients start empty
+            // so they never send bitfields.
+            if live.bitfield.is_empty() {
+                live.bitfield = BF::from_boxed_slice(vec![0u8; bitfield_bytes].into_boxed_slice());
+            }
+            let was_set = live.bitfield.replace(have, true);
+            if !was_set && !live.counted_as_seed {
+                self.availability.add_piece(have);
+            }
+            self.update_seeder_flag(live, total_pieces);
+            Some(RecordHaveResult::Updated {
+                is_seeder: live.seeder,
+            })
+        })
+        .flatten()
     }
 
     // Recompute the cached "this peer has the full torrent" flag after its bitfield
@@ -197,26 +281,37 @@ mod tests {
         BF::from_boxed_slice(vec![0u8; 1].into_boxed_slice())
     }
 
-    fn make_peer_states() -> PeerStates {
+    fn make_peer_states_with_pieces(total_pieces: u32) -> PeerStates {
         PeerStates {
             session_stats: Default::default(),
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
             states: Default::default(),
+            availability: PieceAvailability::new(total_pieces),
         }
+    }
+
+    fn make_peer_states() -> PeerStates {
+        make_peer_states_with_pieces(u32::try_from(TOTAL_PIECES).unwrap())
+    }
+
+    // Returns the peer handle, tx, and rx (keeping the receiving end alive).
+    fn add_live_peer_with_tx(peers: &PeerStates, addr: &str) -> (PeerHandle, PeerTx, PeerRx) {
+        let addr: SocketAddr = addr.parse().unwrap();
+        peers.add_if_not_seen(addr);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "test", |peer| {
+                peer.incoming_connection(Id20::default(), tx.clone(), peers, ConnectionKind::Tcp)
+            })
+            .unwrap()
+            .unwrap();
+        (addr, tx, rx)
     }
 
     // Returns the peer handle, keeping the receiving end of the peer channel alive.
     fn add_live_peer(peers: &PeerStates, addr: &str) -> (PeerHandle, PeerRx) {
-        let addr: SocketAddr = addr.parse().unwrap();
-        peers.add_if_not_seen(addr).unwrap();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        peers
-            .with_peer_mut(addr, "test", |peer| {
-                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp)
-            })
-            .unwrap()
-            .unwrap();
+        let (addr, _tx, rx) = add_live_peer_with_tx(peers, addr);
         (addr, rx)
     }
 
@@ -256,17 +351,14 @@ mod tests {
     #[test]
     fn bitfield_completed_piece_by_piece_counts_as_seeder() {
         let peers = make_peer_states();
-        let (addr, _rx) = add_live_peer(&peers, "127.0.0.1:1234");
+        let (addr, tx, _rx) = add_live_peer_with_tx(&peers, "127.0.0.1:1234");
         peers
-            .update_bitfield(addr, empty_bitfield(), TOTAL_PIECES)
+            .update_bitfield_for_tx(addr, &tx, empty_bitfield(), TOTAL_PIECES)
             .unwrap();
 
         for piece in 0..TOTAL_PIECES {
             peers
-                .with_live_mut(addr, "test", |live| {
-                    *live.bitfield.get_mut(piece).unwrap() = true;
-                    peers.update_seeder_flag(live, TOTAL_PIECES);
-                })
+                .record_have_for_tx(addr, &tx, piece, 1, TOTAL_PIECES)
                 .unwrap();
             let expected = u32::from(piece == TOTAL_PIECES - 1);
             assert_eq!(live_seeders(&peers), (expected, expected));
@@ -307,5 +399,185 @@ mod tests {
 
         peers.drop_peer(a).unwrap();
         assert_eq!(live_seeders(&peers), (1, 1));
+    }
+
+    fn bf_from_pieces(bitfield_bytes: usize, pieces: &[usize], set_trailing_padding: bool) -> BF {
+        let mut bf = BF::from_boxed_slice(vec![0u8; bitfield_bytes].into_boxed_slice());
+        for &p in pieces {
+            bf.set(p, true);
+        }
+        if set_trailing_padding {
+            // Set high padding bits (10..16) to ensure availability ignores padding.
+            for p in 10..(bitfield_bytes * 8) {
+                bf.set(p, true);
+            }
+        }
+        bf
+    }
+
+    fn assert_availability_matches_live_recount(
+        peers: &PeerStates,
+        total_pieces: usize,
+        step: &str,
+    ) {
+        let mut expected = vec![0u32; total_pieces];
+        for entry in peers.states.iter() {
+            if let PeerState::Live(live) = entry.value().get_state() {
+                for (p, slot) in expected.iter_mut().enumerate() {
+                    if live.bitfield.get(p).as_deref() == Some(&true) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        for (p, &exp) in expected.iter().enumerate() {
+            assert_eq!(
+                peers.availability.get(p),
+                exp,
+                "availability mismatch for piece {p} after step: {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn availability_matches_live_recount_across_all_transitions() {
+        // Non-multiple of 8 so trailing bitfield padding bits (10..16) are tested.
+        const PIECES: usize = 10;
+        const BF_BYTES: usize = 2;
+
+        let peers = make_peer_states_with_pieces(u32::try_from(PIECES).unwrap());
+        assert_availability_matches_live_recount(&peers, PIECES, "initial empty");
+
+        // 1. Peer A: first partial bitfield (with trailing padding bits set).
+        let (a, tx_a1, _rx_a1) = add_live_peer_with_tx(&peers, "127.0.0.1:2001");
+        peers
+            .update_bitfield_for_tx(
+                a,
+                &tx_a1,
+                bf_from_pieces(BF_BYTES, &[0, 2, 9], true),
+                PIECES,
+            )
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "A first partial bitfield");
+
+        // 2. Peer A: second bitfield replaces first, then repeated have, then out-of-range have.
+        peers
+            .update_bitfield_for_tx(
+                a,
+                &tx_a1,
+                bf_from_pieces(BF_BYTES, &[1, 2, 5], false),
+                PIECES,
+            )
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "A replacement partial bitfield");
+
+        peers
+            .record_have_for_tx(a, &tx_a1, 2, BF_BYTES, PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "A duplicate have");
+
+        peers
+            .record_have_for_tx(a, &tx_a1, 7, BF_BYTES, PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "A new have");
+
+        assert!(matches!(
+            peers.record_have_for_tx(a, &tx_a1, PIECES, BF_BYTES, PIECES),
+            Some(RecordHaveResult::OutOfRange)
+        ));
+        assert_availability_matches_live_recount(&peers, PIECES, "A out-of-range have");
+
+        // 3. Peer B: empty-start peer sending only haves until it becomes a seeder.
+        let (b, tx_b, _rx_b) = add_live_peer_with_tx(&peers, "127.0.0.1:2002");
+        for p in 0..PIECES {
+            peers
+                .record_have_for_tx(b, &tx_b, p, BF_BYTES, PIECES)
+                .unwrap();
+            assert_availability_matches_live_recount(
+                &peers,
+                PIECES,
+                &format!("B empty-start have {p}"),
+            );
+        }
+        assert_eq!(live_seeders(&peers), (1, 1));
+        // Duplicate have after reaching full torrent via haves.
+        peers
+            .record_have_for_tx(b, &tx_b, 0, BF_BYTES, PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "B duplicate have as seeder");
+
+        // 4. Peer C: full-bitfield seeder (counted_as_seed = true) + duplicate have + replaced with partial + back to full.
+        let (c, tx_c, _rx_c) = add_live_peer_with_tx(&peers, "127.0.0.1:2003");
+        let full_10 = bf_from_pieces(BF_BYTES, &(0..PIECES).collect::<Vec<_>>(), true);
+        peers
+            .update_bitfield_for_tx(c, &tx_c, full_10.clone(), PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "C full-bitfield seeder");
+        peers
+            .record_have_for_tx(c, &tx_c, 3, BF_BYTES, PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "C duplicate have on seed");
+        peers
+            .update_bitfield_for_tx(c, &tx_c, bf_from_pieces(BF_BYTES, &[3, 4], false), PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "C seed replaced by partial");
+        peers
+            .update_bitfield_for_tx(c, &tx_c, full_10.clone(), PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "C partial replaced by seed");
+
+        // 5. Peer B (seeder via haves) transitions to Dead.
+        peers
+            .with_peer_mut(b, "test_dead", |peer| {
+                peer.set_state(PeerState::Dead, &peers);
+            })
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "B -> Dead");
+
+        // 6. Peer C (counted_as_seed) transitions to NotNeeded.
+        peers.mark_peer_not_needed(c).unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "C -> NotNeeded");
+
+        // 7. Peer A replaced by a newer connection on the same address:
+        //    NotNeeded -> incoming replacement; stale tx_a1 mutations must be ignored.
+        peers.mark_peer_not_needed(a).unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "A -> NotNeeded");
+        let (_, tx_a2, _rx_a2) = add_live_peer_with_tx(&peers, "127.0.0.1:2001");
+        peers
+            .update_bitfield_for_tx(a, &tx_a2, bf_from_pieces(BF_BYTES, &[8, 9], false), PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "A replacement connection");
+        // Stale connection attempts to mutate A's bitfield/have -> ignored.
+        assert!(
+            peers
+                .update_bitfield_for_tx(a, &tx_a1, full_10.clone(), PIECES)
+                .is_none()
+        );
+        assert!(
+            peers
+                .record_have_for_tx(a, &tx_a1, 0, BF_BYTES, PIECES)
+                .is_none()
+        );
+        assert_availability_matches_live_recount(&peers, PIECES, "A stale tx ignored");
+
+        // 8. Peer D added and removed via drop_peer.
+        let (d, tx_d, _rx_d) = add_live_peer_with_tx(&peers, "127.0.0.1:2004");
+        peers
+            .update_bitfield_for_tx(d, &tx_d, full_10, PIECES)
+            .unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "D full seeder added");
+        peers.drop_peer(d).unwrap();
+        assert_availability_matches_live_recount(&peers, PIECES, "D dropped via drop_peer");
+
+        // 9. Dropping PeerStates destroys remaining live peers cleanly (Peer A still live).
+        drop(peers);
+    }
+
+    #[test]
+    #[should_panic(expected = "piece availability went below zero")]
+    fn availability_underflow_panics_instead_of_clamping() {
+        let avail = PieceAvailability::new(4);
+        let bf = bf_from_pieces(1, &[1], false);
+        avail.remove_pieces(&bf);
     }
 }

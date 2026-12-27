@@ -1,7 +1,8 @@
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     chunk_tracker::{ChunkTracker, HaveNeededSelected},
+    piece_picking::FilePrioritySet,
     type_aliases::FileStorage,
 };
 
@@ -16,9 +17,14 @@ pub struct TorrentStatePaused {
 }
 
 impl TorrentStatePaused {
-    pub(crate) fn update_only_files(&mut self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
+    pub(crate) fn set_file_priorities(
+        &mut self,
+        priorities: &FilePrioritySet,
+    ) -> anyhow::Result<()> {
+        let piece_priorities =
+            priorities.derive_piece_priorities(self.metadata.lengths(), &self.metadata.file_infos);
         self.chunk_tracker
-            .update_only_files(&self.metadata.file_infos, only_files)?;
+            .set_piece_priorities(piece_priorities, |_| false)?;
         Ok(())
     }
 

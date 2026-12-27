@@ -91,12 +91,13 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
+    piece_picking::{FilePriority, FilePrioritySet, PieceAvailability, PieceOrder, PiecePicker},
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FileStorage, PeerHandle},
 };
 
 use self::{
@@ -107,7 +108,7 @@ use self::{
             snapshot::{PeerStatsFilter, PeerStatsSnapshot},
         },
     },
-    peers::PeerStates,
+    peers::{PeerStates, RecordHaveResult},
     stats::{atomic::AtomicStats, snapshot::StatsSnapshot},
 };
 
@@ -118,17 +119,13 @@ use super::{
     utils::{TimedExistence, timeit},
 };
 
-fn make_piece_bitfield(lengths: &Lengths) -> BF {
-    BF::from_boxed_slice(vec![0; lengths.piece_bitfield_bytes()].into_boxed_slice())
-}
-
 pub(crate) struct TorrentStateLocked {
     // Coordinates piece state: what chunks we have, need, and what pieces are in-flight.
     // If this is None, the torrent was paused, and this live state is useless, and needs to be dropped.
     pub(crate) pieces: Option<PieceTracker>,
 
-    // The sorted file list in which order to download them.
-    file_priorities: FilePriorities,
+    // Piece picking policy (RarestFirst / InOrder) and precomputed file order for InOrder.
+    picker: PiecePicker,
 
     // If this is None, then it was already used
     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
@@ -228,6 +225,8 @@ impl TorrentStateLive {
 
     pub(crate) fn new(
         paused: TorrentStatePaused,
+        piece_order: PieceOrder,
+        file_priorities: &[FilePriority],
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
@@ -245,19 +244,12 @@ impl TorrentStateLive {
         let initially_whole_finished = paused.chunk_tracker.is_whole_torrent_finished();
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
-        };
+        let picker = PiecePicker::new(
+            piece_order,
+            lengths,
+            &paused.metadata.file_infos,
+            file_priorities,
+        );
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -275,10 +267,11 @@ impl TorrentStateLive {
                 stats: Default::default(),
                 states: Default::default(),
                 live_outgoing_peers: Default::default(),
+                availability: PieceAvailability::new(lengths.total_pieces()),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
-                file_priorities,
+                picker,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
             }),
@@ -700,9 +693,15 @@ impl TorrentStateLive {
         TimedExistence::new(timeit(reason, || self._locked.write()), reason)
     }
 
-    fn set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) {
+    fn set_peer_live(
+        &self,
+        handle: PeerHandle,
+        tx: &PeerTx,
+        h: Handshake,
+        connection_kind: ConnectionKind,
+    ) {
         self.peers.with_peer_mut(handle, "set_peer_live", |p| {
-            p.connecting_to_live(h.peer_id, &self.peers, connection_kind);
+            p.connecting_to_live(h.peer_id, tx, &self.peers, connection_kind);
         });
     }
 
@@ -812,18 +811,57 @@ impl TorrentStateLive {
         Err(res)
     }
 
-    pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
-        let hns = self
-            .lock_write("update_only_files")
-            .get_pieces_mut()?
-            .update_only_files(&self.metadata.file_infos, only_files)?;
+    pub(crate) fn set_file_priorities(&self, priorities: &FilePrioritySet) -> anyhow::Result<()> {
+        let piece_priorities =
+            priorities.derive_piece_priorities(&self.lengths, &self.metadata.file_infos);
+        let streamed_ranges: Vec<std::ops::Range<u32>> = self
+            .streams
+            .streamed_file_ids()
+            .filter_map(|file_id| self.metadata.file_infos.get(file_id))
+            .map(|fi| fi.piece_range.clone())
+            .collect();
+
+        let (hns, released, should_disconnect_seeders) = {
+            let mut g = self.lock_write("set_file_priorities");
+            let locked = &mut **g;
+            let pieces = locked.get_pieces_mut()?;
+            let (hns, released) = pieces.set_piece_priorities(piece_priorities, |p| {
+                streamed_ranges.iter().any(|r| r.contains(&p.get()))
+            })?;
+            locked
+                .picker
+                .update_files(&self.metadata.file_infos, priorities.as_slice());
+            let should_disconnect =
+                hns.finished() && !self.has_active_streams_unfinished_files(locked);
+            (hns, released, should_disconnect)
+        };
+
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
-        if !hns.finished() {
+        for (piece, peer) in released {
+            self.peers
+                .with_live_mut(peer, "cancel_skipped_piece", |live| {
+                    live.cancel_inflight_requests_for_piece(piece);
+                });
+        }
+
+        self.new_pieces_notify.notify_waiters();
+
+        if hns.finished() {
+            self.finished_notify.notify_waiters();
+            if should_disconnect_seeders {
+                self.disconnect_all_peers_that_have_full_torrent();
+            }
+        } else {
             self.reconnect_all_not_needed_peers();
         }
         Ok(())
+    }
+
+    pub(crate) fn set_piece_order(&self, order: PieceOrder) {
+        self.lock_write("set_piece_order").picker.set_order(order);
+        self.new_pieces_notify.notify_waiters();
     }
 
     // If we have all selected pieces but not necessarily all pieces.
@@ -909,17 +947,34 @@ impl TorrentStateLive {
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {
+        let mut released_any = false;
         for mut pe in self.peers.states.iter_mut() {
             if let PeerState::Live(l) = pe.value().get_state()
                 && l.has_full_torrent(self.lengths.total_pieces() as usize)
             {
+                let addr = *pe.key();
                 let prev = pe.value_mut().set_not_needed(&self.peers);
+                // Release any in-flight pieces owned by this peer before letting it go,
+                // because on_peer_died returns early on PeerState::NotNeeded. Taking the
+                // torrent state lock while holding this peer's shard guard follows the
+                // established lock order (peer shard -> torrent state) and prevents a
+                // reconnecting peer at the same address from racing piece release.
+                if let Ok(pieces) = self
+                    .lock_write("release_pieces_of_hung_up_peer")
+                    .get_pieces_mut()
+                    && pieces.release_pieces_owned_by(addr) > 0
+                {
+                    released_any = true;
+                }
                 let _ = prev
                     .take_live_no_counters()
                     .unwrap()
                     .tx
                     .send(WriterRequest::Disconnect(Ok(())));
             }
+        }
+        if released_any {
+            self.new_pieces_notify.notify_waiters();
         }
     }
 
@@ -1155,7 +1210,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
-        self.state.set_peer_live(self.addr, handshake, ckind);
+        self.state
+            .set_peer_live(self.addr, &self.tx, handshake, ckind);
         Ok(())
     }
 
@@ -1292,6 +1348,28 @@ impl PeerHandler {
                 return Ok(());
             }
         };
+        // Check whether this connection still owns the peer entry before taking state.
+        // If disconnect_all_peers_that_have_full_torrent moved the entry to NotNeeded
+        // (and a priority change may already have re-queued or reconnected it), this
+        // old connection must not disturb the newer entry.
+        match pe.value().get_state() {
+            PeerState::Connecting(tx) if tx.same_channel(&self.tx) => {}
+            PeerState::Live(live) if live.tx.same_channel(&self.tx) => {}
+            PeerState::NotNeeded => {
+                return Ok(());
+            }
+            other => {
+                debug!(
+                    id = self.state.shared.id,
+                    info_hash = ?self.state.shared.info_hash,
+                    addr = ?handle,
+                    state = other.name(),
+                    "ignoring on_peer_died from superseded peer connection"
+                );
+                return Ok(());
+            }
+        }
+
         let prev = pe.value_mut().take_state(peers);
 
         match prev {
@@ -1324,23 +1402,7 @@ impl PeerHandler {
                     self.state.new_pieces_notify.notify_waiters();
                 }
             }
-            PeerState::NotNeeded => {
-                // Restore it as std::mem::take() replaced it above.
-                pe.value_mut().set_state(PeerState::NotNeeded, peers);
-                return Ok(());
-            }
-            s @ PeerState::Queued | s @ PeerState::Dead => {
-                warn!(
-                    id = self.state.shared.id,
-                    info_hash = ?self.state.shared.info_hash,
-                    addr = ?handle,
-                    "bug: peer was in a wrong state {s:?}, ignoring it forever"
-                );
-                // Prevent deadlocks.
-                drop(pe);
-                self.state.peers.drop_peer(handle);
-                return Ok(());
-            }
+            PeerState::NotNeeded | PeerState::Queued | PeerState::Dead => unreachable!(),
         };
 
         let _error = match error {
@@ -1450,23 +1512,22 @@ impl PeerHandler {
             .state
             .peers
             .with_live_mut(self.addr, "acquire_next_piece", |live| {
+                if !live.tx.same_channel(&self.tx) {
+                    return Ok(None);
+                }
                 let mut g = self.state.lock_write("acquire_next_piece");
 
                 let bf = &live.bitfield;
                 // Extract references to disjoint fields
-                let TorrentStateLocked {
-                    pieces,
-                    file_priorities,
-                    ..
-                } = &mut **g;
+                let TorrentStateLocked { pieces, picker, .. } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
-                    file_priorities,
-                    file_infos: &self.state.metadata.file_infos,
-                    peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+                    picker,
+                    availability: &self.state.peers.availability,
+                    peer_bitfield: bf,
                     can_steal: |p| {
                         self.state.per_piece_locks[p.get_usize()]
                             .try_write()
@@ -1547,35 +1608,33 @@ impl PeerHandler {
     }
 
     fn on_have(&self, have: u32) {
-        self.state
-            .peers
-            .with_live_mut(self.addr, "on_have", |live| {
-                // If bitfield wasn't allocated yet, let's do it. Some clients start empty so they never
-                // send bitfields.
-                if live.bitfield.is_empty() {
-                    live.bitfield = make_piece_bitfield(&self.state.lengths);
-                }
-                match live.bitfield.get_mut(have as usize) {
-                    Some(mut v) => *v = true,
-                    None => {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "received have {} out of range",
-                            have
-                        );
-                        return;
-                    }
-                };
+        let Some(result) = self.state.peers.record_have_for_tx(
+            self.addr,
+            &self.tx,
+            have as usize,
+            self.state.lengths.piece_bitfield_bytes(),
+            self.state.lengths.total_pieces() as usize,
+        ) else {
+            return;
+        };
+        match result {
+            RecordHaveResult::OutOfRange => {
+                warn!(
+                    id = self.state.shared.id,
+                    info_hash = ?self.state.shared.info_hash,
+                    addr = ?self.addr,
+                    "received have {} out of range",
+                    have
+                );
+                return;
+            }
+            RecordHaveResult::Updated { is_seeder } => {
                 trace!("updated bitfield with have={}", have);
-                self.state
-                    .peers
-                    .update_seeder_flag(live, self.state.lengths.total_pieces() as usize);
-                if live.seeder {
+                if is_seeder {
                     debug!("peer has full torrent");
                 }
-            });
+            }
+        }
         self.on_bitfield_notify.notify_waiters();
     }
 
@@ -1594,10 +1653,19 @@ impl PeerHandler {
         {
             debug!("peer has full torrent");
         }
-        self.state
+        if self
+            .state
             .peers
-            .update_bitfield(self.addr, bf, self.state.lengths.total_pieces() as usize);
-        self.on_bitfield_notify.notify_waiters();
+            .update_bitfield_for_tx(
+                self.addr,
+                &self.tx,
+                bf,
+                self.state.lengths.total_pieces() as usize,
+            )
+            .is_some()
+        {
+            self.on_bitfield_notify.notify_waiters();
+        }
         Ok(())
     }
 
@@ -1660,6 +1728,9 @@ impl PeerHandler {
         };
 
         loop {
+            // Register before checking finished state so a concurrent priority raise
+            // cannot miss waking an idle peer.
+            let idle_notify = self.state.new_pieces_notify.notified();
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
@@ -1681,9 +1752,7 @@ impl PeerHandler {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 } else {
-                    // TODO: wait for a notification of interest, e.g. update of selected files or new streams or change
-                    // in peer interest.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), idle_notify).await;
                     continue;
                 }
             }
@@ -1738,8 +1807,13 @@ impl PeerHandler {
                     .state
                     .peers
                     .with_live_mut(handle, "add chunk request", |live| {
-                        live.add_inflight_request(chunk)
-                    }) {
+                        if !live.tx.same_channel(&self.tx) {
+                            return None;
+                        }
+                        Some(live.add_inflight_request(chunk))
+                    })
+                    .flatten()
+                {
                     Some(true) => {}
                     Some(false) => {
                         // This request was already in-flight for this peer for this chunk.
@@ -1815,6 +1889,9 @@ impl PeerHandler {
             .state
             .peers
             .with_live_mut(self.addr, "inflight_requests.remove", |h| {
+                if !h.tx.same_channel(&self.tx) {
+                    return Ok(false);
+                }
                 match h.remove_inflight_request(&chunk_info) {
                     RemoveInflightRequestResult::Expected => Ok(true),
                     RemoveInflightRequestResult::LateCanceled => {

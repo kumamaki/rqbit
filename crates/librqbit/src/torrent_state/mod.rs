@@ -41,6 +41,7 @@ use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
 use crate::limits::LimitsConfig;
+use crate::piece_picking::{FilePriority, FilePrioritySet, PieceOrder};
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
@@ -104,7 +105,8 @@ pub(crate) struct ManagedTorrentLocked {
     // This should change only on "unpause".
     pub(crate) paused: bool,
     pub(crate) state: ManagedTorrentState,
-    pub(crate) only_files: Option<Vec<usize>>,
+    pub(crate) priorities: FilePrioritySet,
+    pub(crate) piece_order: PieceOrder,
 }
 
 #[derive(Default)]
@@ -329,7 +331,54 @@ impl ManagedTorrent {
     }
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
-        self.locked.read().only_files.clone()
+        let metadata = self.metadata.load();
+        let metadata = metadata.as_ref()?;
+        self.locked
+            .read()
+            .priorities
+            .only_files(&metadata.file_infos)
+    }
+
+    /// Current per-file download priorities in `file_infos` order.
+    pub fn file_priorities(&self) -> Vec<FilePriority> {
+        self.locked.read().priorities.as_slice().to_vec()
+    }
+
+    /// Current piece selection order (`RarestFirst` or `InOrder`).
+    pub fn piece_order(&self) -> PieceOrder {
+        self.locked.read().piece_order
+    }
+
+    /// Replace all per-file priorities. Takes effect immediately across `Live`, `Paused`,
+    /// `Initializing`, and `Error` states without restarting or rechecking.
+    pub(crate) fn set_file_priorities(&self, priorities: Vec<FilePriority>) -> anyhow::Result<()> {
+        let metadata = self.metadata.load();
+        let metadata = metadata.as_ref().context("torrent is not resolved")?;
+
+        let mut g = self.locked.write();
+        g.priorities.set_all(&metadata.file_infos, priorities)?;
+        let updated = g.priorities.clone();
+        match &mut g.state {
+            ManagedTorrentState::Initializing(_)
+            | ManagedTorrentState::Error(_)
+            | ManagedTorrentState::None => {}
+            ManagedTorrentState::Paused(p) => {
+                p.set_file_priorities(&updated)?;
+            }
+            ManagedTorrentState::Live(l) => {
+                l.set_file_priorities(&updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Switch piece picking order (`RarestFirst` / `InOrder`) without restarting.
+    pub(crate) fn set_piece_order(&self, order: PieceOrder) {
+        let mut g = self.locked.write();
+        g.piece_order = order;
+        if let ManagedTorrentState::Live(l) = &g.state {
+            l.set_piece_order(order);
+        }
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
@@ -460,7 +509,7 @@ impl ManagedTorrent {
                             init.finish_check();
 
                             match check_result {
-                                Ok(paused) => {
+                                Ok(mut paused) => {
                                     let mut g = t.locked.write();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
@@ -470,6 +519,8 @@ impl ManagedTorrent {
                                         return Ok(());
                                     }
 
+                                    // Apply any priority updates made while checking without rechecking.
+                                    paused.set_file_priorities(&g.priorities)?;
                                     g.state = ManagedTorrentState::Paused(paused);
                                     let effective_start_paused = g.paused || start_paused;
                                     t.state_change_notify.notify_waiters();
@@ -510,7 +561,13 @@ impl ManagedTorrent {
                     }
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    let live = TorrentStateLive::new(
+                        paused,
+                        g.piece_order,
+                        g.priorities.as_slice(),
+                        tx,
+                        token.clone(),
+                    )?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     drop(g);
                     t.state_change_notify.notify_waiters();
@@ -527,7 +584,7 @@ impl ManagedTorrent {
                     let initializing = Arc::new(TorrentStateInitializing::new(
                         t.shared.clone(),
                         metadata.clone(),
-                        g.only_files.clone(),
+                        g.priorities.clone(),
                         t.shared
                             .storage_factory
                             .create_and_init(t.shared(), &metadata)?,
@@ -717,36 +774,27 @@ impl ManagedTorrent {
         .boxed()
     }
 
-    // Returns true if needed to unpause torrent.
-    // This is just implementation detail - it's easier to pause/unpause than to tinker with internals.
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
         let metadata = self.metadata.load();
         let metadata = metadata.as_ref().context("torrent is not resolved")?;
-        let file_count = metadata.file_infos.len();
-        for f in only_files.iter().copied() {
-            if f >= file_count {
-                anyhow::bail!("only_files contains invalid value {f}")
-            }
-        }
-
-        // if live, need to update chunk tracker
-        // - if already finished: need to pause, then unpause (to reopen files etc)
-        // if paused, need to update chunk tracker
 
         let mut g = self.locked.write();
+        if matches!(&g.state, ManagedTorrentState::Initializing(_)) {
+            bail!("can't update initializing torrent");
+        }
+        g.priorities
+            .update_only_files(&metadata.file_infos, only_files)?;
+        let updated = g.priorities.clone();
         match &mut g.state {
-            ManagedTorrentState::Initializing(_) => bail!("can't update initializing torrent"),
-            ManagedTorrentState::Error(_) => {}
-            ManagedTorrentState::None => {}
+            ManagedTorrentState::Initializing(_) => unreachable!(),
+            ManagedTorrentState::Error(_) | ManagedTorrentState::None => {}
             ManagedTorrentState::Paused(p) => {
-                p.update_only_files(only_files)?;
+                p.set_file_priorities(&updated)?;
             }
             ManagedTorrentState::Live(l) => {
-                l.update_only_files(only_files)?;
+                l.set_file_priorities(&updated)?;
             }
-        };
-
-        g.only_files = Some(only_files.iter().copied().collect());
+        }
         Ok(())
     }
 }

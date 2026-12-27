@@ -146,14 +146,24 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.dec(&self.state);
         }
+        if let PeerState::Live(live) = &self.state {
+            counters.forget_availability(live);
+        }
         if let (Some(addr), PeerState::Live(..)) = (self.outgoing_address, &self.state) {
             counters.live_outgoing_peers.write().remove(&addr);
         }
     }
 
     pub fn set_state(&mut self, new: PeerState, counters: &PeerStates) -> PeerState {
+        debug_assert!(
+            !matches!(&new, PeerState::Live(live) if !live.bitfield.is_empty() || live.counted_as_seed),
+            "LivePeerState inserted into Peer must start with an empty bitfield"
+        );
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
+        }
+        if let PeerState::Live(live) = &self.state {
+            counters.forget_availability(live);
         }
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {
@@ -225,10 +235,13 @@ impl Peer {
     pub fn connecting_to_live(
         &mut self,
         peer_id: Id20,
+        expected_tx: &PeerTx,
         counters: &PeerStates,
         conn_kind: ConnectionKind,
     ) -> Option<&mut LivePeerState> {
-        if let PeerState::Connecting(_) = &self.state {
+        if let PeerState::Connecting(cur_tx) = &self.state
+            && cur_tx.same_channel(expected_tx)
+        {
             let tx = match self.take_state(counters) {
                 PeerState::Connecting(tx) => tx,
                 _ => unreachable!(),
@@ -266,6 +279,12 @@ pub(crate) struct LivePeerState {
     // with the bitfield by PeerStates::update_seeder_flag.
     pub seeder: bool,
 
+    // Whether this peer's contribution to PieceAvailability is accounted via the
+    // single seed counter rather than per-piece counts. Stays false if the peer
+    // reached full-torrent status via incremental Have messages so disconnect
+    // undoes the exact per-piece increments that were applied.
+    pub counted_as_seed: bool,
+
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
 
@@ -295,6 +314,7 @@ impl LivePeerState {
             peer_interested: initial_interested,
             bitfield: BF::default(),
             seeder: false,
+            counted_as_seed: false,
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),

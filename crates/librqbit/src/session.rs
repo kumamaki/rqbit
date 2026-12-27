@@ -24,6 +24,7 @@ use crate::{
     listen::{Accept, ListenerOptions},
     merge_streams::merge_streams,
     peer_connection::PeerConnectionOptions,
+    piece_picking::{FilePriority, FilePrioritySet, PieceOrder},
     read_buf::ReadBuf,
     session_persistence::{SessionPersistenceStore, json::JsonSessionPersistenceStore},
     session_stats::SessionStats,
@@ -259,6 +260,13 @@ pub struct AddTorrentOptions {
     /// An explicit list of file IDs to download.
     /// To see the file indices, run with "list_only".
     pub only_files: Option<Vec<usize>>,
+    /// Per-file download priorities in metadata file order.
+    /// Mutually exclusive with `only_files` and `only_files_regex`.
+    #[serde(default)]
+    pub file_priorities: Option<Vec<FilePriority>>,
+    /// Piece selection order (`RarestFirst` by default).
+    #[serde(default)]
+    pub piece_order: PieceOrder,
     /// Allow writing on top of existing files, including when resuming a torrent.
     /// You probably want to set it, however for safety it's not default.
     ///
@@ -1733,12 +1741,24 @@ impl Session {
 
         trace!("Torrent metadata: {:#?}", &metadata.info.info());
 
+        if opts.file_priorities.is_some()
+            && (opts.only_files.is_some() || opts.only_files_regex.is_some())
+        {
+            bail!("file_priorities cannot be combined with only_files or only_files_regex");
+        }
+
         let only_files = compute_only_files(
             &metadata.info,
             opts.only_files,
             opts.only_files_regex,
             opts.list_only,
         )?;
+        let priorities = FilePrioritySet::from_options(
+            &metadata.file_infos,
+            only_files.as_deref(),
+            opts.file_priorities,
+        )?;
+        let piece_order = opts.piece_order;
 
         let output_folder = match (opts.output_folder, opts.sub_folder) {
             (None, None) => self.output_folder.join(
@@ -1828,7 +1848,7 @@ impl Session {
             let initializing = Arc::new(TorrentStateInitializing::new(
                 minfo.clone(),
                 metadata.clone(),
-                only_files.clone(),
+                priorities.clone(),
                 self.spawner
                     .block_in_place(|| minfo.storage_factory.create_and_init(&minfo, &metadata))?,
                 false,
@@ -1837,7 +1857,8 @@ impl Session {
                 locked: RwLock::new(ManagedTorrentLocked {
                     paused: opts.paused,
                     state: ManagedTorrentState::Initializing(initializing),
-                    only_files,
+                    priorities,
+                    piece_order,
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -2069,6 +2090,20 @@ impl Session {
         handle.update_only_files(only_files)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
+    }
+
+    pub async fn set_file_priorities(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        priorities: Vec<FilePriority>,
+    ) -> anyhow::Result<()> {
+        handle.set_file_priorities(priorities)?;
+        self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    pub fn set_piece_order(self: &Arc<Self>, handle: &ManagedTorrentHandle, order: PieceOrder) {
+        handle.set_piece_order(order);
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {

@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use anyhow::Context;
 use buffers::ByteBuf;
 use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
@@ -9,7 +7,8 @@ use tracing::{debug, trace};
 use crate::{
     bitv::{BitV, BoxBitV},
     file_info::FileInfo,
-    type_aliases::{BF, BS, FileInfos, FilePriorities},
+    piece_picking::FilePriority,
+    type_aliases::{BF, BS, FileInfos},
 };
 
 pub struct ChunkTracker {
@@ -30,9 +29,11 @@ pub struct ChunkTracker {
     // These are the pieces that we actually have, fully checked and downloaded.
     have: BoxBitV,
 
-    // The pieces that the user selected. This doesn't change unless update_only_files
-    // was called.
+    // The pieces whose effective priority is non-Skip: derived from `piece_priorities`.
     selected: BF,
+
+    // Effective priority per piece (max over touching non-padding files).
+    piece_priorities: Box<[FilePriority]>,
 
     // How many bytes do we have per each file.
     per_file_bytes: Vec<u64>,
@@ -128,20 +129,11 @@ fn compute_queued_pieces(have_pieces: &BS, selected_pieces: &BS) -> anyhow::Resu
     ))
 }
 
-pub(crate) fn compute_selected_pieces(
-    lengths: &Lengths,
-    only_files_is_empty_or_contains: impl Fn(usize) -> bool,
-    file_infos: &FileInfos,
-) -> BF {
+fn selected_from_priorities(lengths: &Lengths, piece_priorities: &[FilePriority]) -> BF {
     let mut bf = BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
-    for (_, fi) in file_infos
-        .iter()
-        .enumerate()
-        .filter(|(_, fi)| !fi.attrs.padding)
-        .filter(|(id, _)| only_files_is_empty_or_contains(*id))
-    {
-        if let Some(r) = bf.get_mut(fi.piece_range_usize()) {
-            r.fill(true);
+    for (idx, prio) in piece_priorities.iter().enumerate() {
+        if prio.is_wanted() {
+            bf.set(idx, true);
         }
     }
     bf
@@ -158,11 +150,19 @@ impl ChunkTracker {
     pub fn new(
         // Have pieces are the ones we have already downloaded and verified.
         have_pieces: BoxBitV,
-        // Selected pieces are the ones the user has selected
-        selected_pieces: BF,
+        // Effective priority of every piece; non-Skip pieces are selected for download.
+        piece_priorities: Box<[FilePriority]>,
         lengths: Lengths,
         file_infos: &FileInfos,
     ) -> anyhow::Result<Self> {
+        if piece_priorities.len() != lengths.total_pieces() as usize {
+            anyhow::bail!(
+                "bug: {} piece priorities for {} pieces",
+                piece_priorities.len(),
+                lengths.total_pieces()
+            );
+        }
+        let selected_pieces = selected_from_priorities(&lengths, &piece_priorities);
         let needed_pieces = compute_queued_pieces(have_pieces.as_slice(), &selected_pieces)
             .context("error computing needed pieces")?;
 
@@ -174,6 +174,7 @@ impl ChunkTracker {
                 .context("error computing chunk status")?,
             queue_pieces: needed_pieces,
             selected: selected_pieces,
+            piece_priorities,
             lengths,
             have: have_pieces,
             hns: HaveNeededSelected::default(),
@@ -211,7 +212,7 @@ impl ChunkTracker {
     }
 
     pub fn reserve_needed_piece(&mut self, index: ValidPieceIndex) {
-        self.queue_pieces.set(index.get() as usize, false)
+        self.queue_pieces.set(index.get() as usize, false);
     }
 
     pub fn get_hns(&self) -> &HaveNeededSelected {
@@ -233,19 +234,12 @@ impl ChunkTracker {
         hns
     }
 
-    pub(crate) fn iter_queued_pieces<'a>(
-        &'a self,
-        file_priorities: &'a FilePriorities,
-        file_infos: &'a FileInfos,
-    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
-        file_priorities
-            .iter()
-            .filter_map(|p| Some((*p, file_infos.get(*p)?)))
-            .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
-            .flat_map(|(_id, f)| f.iter_piece_priorities())
-            .filter(|id| self.queue_pieces[*id])
-            .filter_map(|id| id.try_into().ok())
-            .filter_map(|id| self.lengths.validate_piece_index(id))
+    pub(crate) fn queued_pieces(&self) -> &BS {
+        &self.queue_pieces
+    }
+
+    pub(crate) fn piece_priorities(&self) -> &[FilePriority] {
+        &self.piece_priorities
     }
 
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
@@ -263,7 +257,9 @@ impl ChunkTracker {
             return;
         }
         debug!("marking piece={} as broken", index);
-        self.queue_pieces.set(index.get() as usize, true);
+        let id = index.get() as usize;
+        let selected = self.selected.get(id).is_some_and(|b| *b);
+        self.queue_pieces.set(id, selected);
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }
@@ -272,7 +268,7 @@ impl ChunkTracker {
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
         let id = idx.get() as usize;
         // While its hash was being checked the piece was neither in-flight nor have, and
-        // anything that queues "selected and not have" - update_only_files() re-selecting
+        // anything that queues "selected and not have" - set_piece_priorities() re-selecting
         // its file - queued it. A piece we have is not one a peer should be handed, so
         // whatever queued it in that window is undone here.
         self.queue_pieces.set(id, false);
@@ -325,47 +321,43 @@ impl ChunkTracker {
         Some(ChunkMarkingResult::NotCompleted)
     }
 
-    pub fn update_only_files(
+    /// Replaces effective per-piece priorities, deriving selection from non-Skip entries.
+    ///
+    /// Newly wanted pieces are queued unless we already have them or `is_inflight` says
+    /// a peer is already downloading them. Pieces dropped to `Skip` leave the queue;
+    /// data on disk and `have` are untouched.
+    pub fn set_piece_priorities(
         &mut self,
-        file_infos: &FileInfos,
-        new_only_files: &HashSet<usize>,
+        piece_priorities: Box<[FilePriority]>,
+        is_inflight: impl Fn(ValidPieceIndex) -> bool,
     ) -> anyhow::Result<HaveNeededSelected> {
-        let selected = compute_selected_pieces(
-            &self.lengths,
-            |idx| new_only_files.contains(&idx),
-            file_infos,
-        );
-        let prev_selected = std::mem::replace(&mut self.selected, selected);
-
-        // prev_selected=false and selected=true and have=false: requeue the piece
-        {
-            let mut b = BF::from_boxed_slice(
-                vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice(),
+        if piece_priorities.len() != self.lengths.total_pieces() as usize {
+            anyhow::bail!(
+                "bug: {} piece priorities for {} pieces",
+                piece_priorities.len(),
+                self.lengths.total_pieces()
             );
-            for idx in self
-                .selected
-                .iter_ones()
-                .filter(|idx| !prev_selected[*idx] && !self.have.as_slice()[*idx])
+        }
+        let selected = selected_from_priorities(&self.lengths, &piece_priorities);
+        let prev_selected = std::mem::replace(&mut self.selected, selected);
+        self.piece_priorities = piece_priorities;
+
+        // prev_selected=false and selected=true and have=false: queue if not already in-flight.
+        for idx in 0..self.lengths.total_pieces() {
+            let i = idx as usize;
+            if !self.selected[i] || prev_selected[i] || self.have.as_slice()[i] {
+                continue;
+            }
+            if let Some(valid) = self.lengths.validate_piece_index(idx)
+                && !is_inflight(valid)
             {
-                b.set(idx, true);
-            }
-
-            for idx in b.iter_ones() {
-                #[allow(clippy::cast_possible_truncation)]
-                if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
-                    self.mark_piece_broken_if_not_have(idx);
-                }
+                self.mark_piece_broken_if_not_have(valid);
             }
         }
 
-        // selected=false, have=false: don't need the piece, and don't have it - cancel downloading it
-        {
-            // TODO: is there a better way to write this?
-            // self.queue_pieces &= self.have | self.selected;
-            let mut have_or_selected: BF = self.selected.clone();
-            have_or_selected |= self.have.as_slice();
-            self.queue_pieces &= have_or_selected;
-        }
+        // Unselected pieces leave the queue; pieces we have are never queued.
+        let selected_mask = self.selected.clone();
+        self.queue_pieces &= selected_mask;
 
         self.hns = self.calc_hns();
         Ok(self.hns)
@@ -419,10 +411,31 @@ mod tests {
     use std::collections::HashSet;
 
     use crate::{
-        bitv::BitV, chunk_tracker::HaveNeededSelected, file_info::FileInfo, type_aliases::BF,
+        bitv::BitV,
+        chunk_tracker::HaveNeededSelected,
+        file_info::FileInfo,
+        piece_picking::{FilePriority, FilePrioritySet},
+        type_aliases::{BF, FileInfos},
     };
 
     use super::{ChunkTracker, compute_chunk_have_status};
+
+    fn all_normal(l: &Lengths) -> Box<[FilePriority]> {
+        vec![FilePriority::Normal; l.total_pieces() as usize].into_boxed_slice()
+    }
+
+    fn select_only(
+        ct: &mut ChunkTracker,
+        files: &FileInfos,
+        only: impl IntoIterator<Item = usize>,
+    ) -> HaveNeededSelected {
+        let mut pset = FilePrioritySet::from_options(files, None, None).unwrap();
+        pset.update_only_files(files, &HashSet::from_iter(only))
+            .unwrap();
+        let lengths = *ct.get_lengths();
+        ct.set_piece_priorities(pset.derive_piece_priorities(&lengths, files), |_| false)
+            .unwrap()
+    }
 
     #[test]
     fn test_compute_chunk_status() {
@@ -572,16 +585,15 @@ mod tests {
         // Initially, we need all files and all pieces.
         let mut ct = ChunkTracker::new(
             initial_have.clone().into_dyn(),
-            initial_selected.clone(),
+            all_normal(&l),
             l,
-            &Default::default(),
+            &all_files,
         )
         .unwrap();
 
         // Select all file, no changes.
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [0, 1, 2, 3]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: total_len,
@@ -592,10 +604,8 @@ mod tests {
         assert_eq!(ct.queue_pieces, initial_selected);
 
         // Select only the first file.
-        println!("Select only the first file.");
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [0]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: all_files[0].len,
@@ -608,8 +618,7 @@ mod tests {
 
         // Select only the second file.
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([1]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [1]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: piece_len as u64,
@@ -622,8 +631,7 @@ mod tests {
 
         // Select only the third file (zero sized one!).
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([2]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [2]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: 0,
@@ -636,8 +644,7 @@ mod tests {
 
         // Select only the fourth file.
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([3]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [3]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: (piece_len + 1) as u64,
@@ -650,8 +657,7 @@ mod tests {
 
         // Select first and last file
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 3]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [0, 3]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: all_files[0].len + all_files[3].len + 1,
@@ -664,8 +670,7 @@ mod tests {
 
         // Select all files
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
-                .unwrap(),
+            select_only(&mut ct, &all_files, [0, 1, 2, 3]),
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: total_len,
@@ -678,7 +683,7 @@ mod tests {
     }
 
     // Between its last chunk arriving and its hash passing, a piece is neither queued,
-    // in-flight nor have. update_only_files() sees "selected and not have" and queues it,
+    // in-flight nor have. set_piece_priorities() sees "selected and not have" and queues it,
     // and the hash then passes: without this, the piece is have AND queued, and the next
     // peer to ask is handed a piece we have.
     #[test]
@@ -694,9 +699,7 @@ mod tests {
         }];
         let bf_len = l.piece_bitfield_bytes();
         let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
-        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
-        selected.get_mut(0..3).unwrap().fill(true);
-        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+        let mut ct = ChunkTracker::new(have.into_dyn(), all_normal(&l), l, &files).unwrap();
         let p0 = l.validate_piece_index(0).unwrap();
 
         // A peer takes the piece, delivers all of it, and the hash check starts: it is
@@ -705,9 +708,8 @@ mod tests {
         assert!(!ct.queue_pieces[0]);
 
         // Meanwhile the user deselects the file and selects it again.
-        ct.update_only_files(&files, &HashSet::new()).unwrap();
-        ct.update_only_files(&files, &HashSet::from_iter([0]))
-            .unwrap();
+        select_only(&mut ct, &files, []);
+        select_only(&mut ct, &files, [0]);
         assert!(ct.queue_pieces[0]);
 
         // The hash passes.
