@@ -779,9 +779,11 @@ mod tests {
                 _url: &'a str,
             ) -> librqbit_core::network::BoxFuture<
                 'a,
-                anyhow::Result<librqbit_core::http::HttpResponse>,
+                std::io::Result<librqbit_core::http::HttpResponse>,
             > {
-                Box::pin(async { anyhow::bail!("unexpected HTTP request in UDP test") })
+                Box::pin(async {
+                    Err(std::io::Error::other("unexpected HTTP request in UDP test"))
+                })
             }
         }
 

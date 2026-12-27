@@ -32,9 +32,9 @@ struct RecordingHttpClient {
 }
 
 impl HttpClient for RecordingHttpClient {
-    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, anyhow::Result<HttpResponse>> {
+    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, io::Result<HttpResponse>> {
         self.urls.lock().push(url.to_owned());
-        Box::pin(async { anyhow::bail!("stub http client refused request") })
+        Box::pin(async { Err(io::Error::other("stub http client refused request")) })
     }
 }
 

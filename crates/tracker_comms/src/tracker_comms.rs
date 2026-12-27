@@ -93,13 +93,16 @@ impl HttpClient for ReqwestHttpClient {
     fn get<'a>(
         &'a self,
         url: &'a str,
-    ) -> librqbit_core::network::BoxFuture<'a, anyhow::Result<librqbit_core::http::HttpResponse>>
+    ) -> librqbit_core::network::BoxFuture<'a, std::io::Result<librqbit_core::http::HttpResponse>>
     {
         Box::pin(async move {
-            let parsed = Url::parse(url)?;
-            let response = self.get_following_redirects(parsed).await?;
+            let parsed = Url::parse(url).map_err(std::io::Error::other)?;
+            let response = self
+                .get_following_redirects(parsed)
+                .await
+                .map_err(std::io::Error::other)?;
             let status = response.status().as_u16();
-            let body = response.bytes().await?;
+            let body = response.bytes().await.map_err(std::io::Error::other)?;
             Ok(librqbit_core::http::HttpResponse { status, body })
         })
     }

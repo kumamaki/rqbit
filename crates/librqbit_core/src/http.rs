@@ -1,3 +1,5 @@
+use std::io;
+
 use bytes::Bytes;
 
 use crate::network::BoxFuture;
@@ -21,5 +23,5 @@ impl HttpResponse {
 /// and IP blocklist/allowlist downloads. Implementations own TLS, redirects,
 /// timeouts, and address-policy enforcement.
 pub trait HttpClient: std::fmt::Debug + Send + Sync + 'static {
-    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, anyhow::Result<HttpResponse>>;
+    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, io::Result<HttpResponse>>;
 }
