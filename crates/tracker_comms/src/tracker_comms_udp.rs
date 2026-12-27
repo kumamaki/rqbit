@@ -778,7 +778,7 @@ mod tests {
             Box::new(()),
             None,
             6881,
-            reqwest::Client::new(),
+            crate::HttpClient::new(reqwest::Client::new()),
             client,
         )
         .unwrap();

@@ -117,7 +117,7 @@ pub struct Session {
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
-    reqwest_client: reqwest::Client,
+    http_client: tracker_comms::HttpClient,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -161,11 +161,12 @@ fn is_bare_info_hash(s: &str) -> bool {
 }
 
 async fn torrent_from_url(
-    reqwest_client: &reqwest::Client,
+    http_client: &tracker_comms::HttpClient,
     url: &str,
 ) -> anyhow::Result<ParsedTorrentFile> {
     let parsed = url::Url::parse(url).context("invalid torrent URL")?;
-    let response = tracker_comms::get_following_redirects(reqwest_client, parsed)
+    let response = http_client
+        .get(parsed)
         .await
         .context("error downloading torrent metadata")?;
     if !response.status().is_success() {
@@ -884,7 +885,7 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
+            let http_client = {
                 let builder = if let Some(proxy) = custom_http_proxy {
                     reqwest::Client::builder()
                         .no_proxy()
@@ -904,10 +905,12 @@ impl Session {
                     b
                 };
 
-                builder
-                    .user_agent(&client_name_and_version)
-                    .build()
-                    .context("error building HTTP(S) client")?
+                tracker_comms::HttpClient::new(
+                    builder
+                        .user_agent(&client_name_and_version)
+                        .build()
+                        .context("error building HTTP(S) client")?,
+                )
             };
 
             let stream_connector = Arc::new(
@@ -925,7 +928,7 @@ impl Session {
 
             let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
                 info!(url = blocklist_url, "loading p2p blocklist");
-                let bl = IpRanges::load_from_url(&reqwest_client, &blocklist_url)
+                let bl = IpRanges::load_from_url(&http_client, &blocklist_url)
                     .await
                     .with_context(|| format!("error reading blocklist from {blocklist_url}"))?;
                 info!(len = bl.len(), "loaded blocklist");
@@ -936,7 +939,7 @@ impl Session {
 
             let allowlist = if let Some(allowlist_url) = opts.allowlist_url {
                 info!(url = allowlist_url, "loading p2p allowlist");
-                let al = IpRanges::load_from_url(&reqwest_client, &allowlist_url)
+                let al = IpRanges::load_from_url(&http_client, &allowlist_url)
                     .await
                     .with_context(|| format!("error reading allowlist from {allowlist_url}"))?;
                 info!(len = al.len(), "loaded allowlist");
@@ -984,7 +987,7 @@ impl Session {
                 announce_port: listen_result.as_ref().and_then(|l| l.announce_port),
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
-                reqwest_client,
+                http_client,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -1319,7 +1322,7 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.reqwest_client, &url).await?
+                            torrent_from_url(&self.http_client, &url).await?
                         }
                         AddTorrent::Url(url) => {
                             bail!(
@@ -1774,7 +1777,7 @@ impl Session {
             Box::new(tracker_rx_stats),
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
+            self.http_client.clone(),
             self.udp_tracker_client.clone(),
         );
 

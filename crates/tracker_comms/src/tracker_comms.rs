@@ -29,43 +29,49 @@ use librqbit_core::network::Network;
 
 const MAX_HTTP_REDIRECTS: usize = 10;
 
-/// Perform an HTTP(S) GET while following redirects hop-by-hop so each hop
-/// re-runs `reqwest`'s request setup (including `Proxy-Authorization` on
-/// cross-host plain-HTTP redirects, which `reqwest` 0.13's `FollowRedirect`
+/// HTTP(S) client wrapper whose only GET entrypoint follows redirects hop-by-hop
+/// so each hop re-runs `reqwest`'s request setup (including `Proxy-Authorization`
+/// on cross-host plain-HTTP redirects, which `reqwest` 0.13's `FollowRedirect`
 /// strips without re-applying).
-pub async fn get_following_redirects(
-    client: &reqwest::Client,
-    mut url: Url,
-) -> anyhow::Result<reqwest::Response> {
-    for _ in 0..=MAX_HTTP_REDIRECTS {
-        let response = client.get(url.clone()).send().await?;
-        let is_redirect = matches!(
-            response.status(),
-            reqwest::StatusCode::MOVED_PERMANENTLY
-                | reqwest::StatusCode::FOUND
-                | reqwest::StatusCode::SEE_OTHER
-                | reqwest::StatusCode::TEMPORARY_REDIRECT
-                | reqwest::StatusCode::PERMANENT_REDIRECT
-        );
-        if !is_redirect {
-            return Ok(response);
-        }
-        let Some(location) = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-        else {
-            return Ok(response);
-        };
-        let next = url
-            .join(location)
-            .map_err(|error| anyhow::anyhow!("invalid redirect Location <{location}>: {error}"))?;
-        if !matches!(next.scheme(), "http" | "https") {
-            anyhow::bail!("unsupported redirect scheme <{}>", next.scheme());
-        }
-        url = next;
+#[derive(Clone)]
+pub struct HttpClient(reqwest::Client);
+
+impl HttpClient {
+    pub fn new(client: reqwest::Client) -> Self {
+        Self(client)
     }
-    anyhow::bail!("too many redirects (limit {MAX_HTTP_REDIRECTS})")
+
+    pub async fn get(&self, mut url: Url) -> anyhow::Result<reqwest::Response> {
+        for _ in 0..=MAX_HTTP_REDIRECTS {
+            let response = self.0.get(url.clone()).send().await?;
+            let is_redirect = matches!(
+                response.status(),
+                reqwest::StatusCode::MOVED_PERMANENTLY
+                    | reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+                    | reqwest::StatusCode::TEMPORARY_REDIRECT
+                    | reqwest::StatusCode::PERMANENT_REDIRECT
+            );
+            if !is_redirect {
+                return Ok(response);
+            }
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+            else {
+                return Ok(response);
+            };
+            let next = url.join(location).map_err(|error| {
+                anyhow::anyhow!("invalid redirect Location <{location}>: {error}")
+            })?;
+            if !matches!(next.scheme(), "http" | "https") {
+                anyhow::bail!("unsupported redirect scheme <{}>", next.scheme());
+            }
+            url = next;
+        }
+        anyhow::bail!("too many redirects (limit {MAX_HTTP_REDIRECTS})")
+    }
 }
 
 pub struct TrackerComms {
@@ -76,7 +82,7 @@ pub struct TrackerComms {
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
-    reqwest_client: reqwest::Client,
+    http_client: HttpClient,
     key: u32,
 }
 
@@ -198,7 +204,7 @@ impl TrackerComms {
         stats: Box<dyn TorrentStatsProvider>,
         force_interval: Option<Duration>,
         announce_port: u16,
-        reqwest_client: reqwest::Client,
+        http_client: HttpClient,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
@@ -230,7 +236,7 @@ impl TrackerComms {
                 force_tracker_interval: force_interval,
                 tx,
                 announce_port,
-                reqwest_client,
+                http_client,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
@@ -341,8 +347,7 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response =
-            get_following_redirects(&self.reqwest_client, url).await?;
+        let response: reqwest::Response = self.http_client.get(url).await?;
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
