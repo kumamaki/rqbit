@@ -190,8 +190,32 @@ async fn test_custom_network_refusals_before_opening_anything() {
             Box::new(|_| {}),
         ),
         (
-            "proxy_http_scheme",
-            format!("http://pulli:{secret}@127.0.0.1:1080"),
+            "proxy_https_scheme",
+            format!("https://pulli:{secret}@127.0.0.1:1080"),
+            CustomNetworkConfigError::InvalidHttpProxyUrl,
+            Box::new(|_| {}),
+        ),
+        (
+            "proxy_http_localhost_domain",
+            format!("http://pulli:{secret}@localhost:1080"),
+            CustomNetworkConfigError::InvalidHttpProxyUrl,
+            Box::new(|_| {}),
+        ),
+        (
+            "proxy_http_non_loopback_ip",
+            format!("http://pulli:{secret}@192.0.2.1:1080"),
+            CustomNetworkConfigError::InvalidHttpProxyUrl,
+            Box::new(|_| {}),
+        ),
+        (
+            "proxy_http_missing_port",
+            format!("http://pulli:{secret}@127.0.0.1"),
+            CustomNetworkConfigError::InvalidHttpProxyUrl,
+            Box::new(|_| {}),
+        ),
+        (
+            "proxy_http_zero_port",
+            format!("http://pulli:{secret}@127.0.0.1:0"),
             CustomNetworkConfigError::InvalidHttpProxyUrl,
             Box::new(|_| {}),
         ),
@@ -609,7 +633,7 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
             ]),
             network: Some(CustomNetworkOptions {
                 network: fake_network.clone(),
-                http_proxy_url: format!("socks5h://pulli:secret@127.0.0.1:{fake_proxy_port}"),
+                http_proxy_url: format!("http://pulli:secret@127.0.0.1:{fake_proxy_port}"),
             }),
             ..Default::default()
         },
@@ -617,15 +641,24 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     .await
     .unwrap();
 
-    // Verify HTTP traffic (e.g. .torrent URL fetch) dials the configured socks5h loopback proxy
-    // on both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) literal loopback URLs.
+    // Verify HTTP traffic (e.g. .torrent URL fetch) dials the configured loopback HTTP proxy
+    // on both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) literal loopback URLs without local DNS.
     let proxy_accept = tokio::spawn(async move {
         let (mut stream, _) = fake_proxy_listener.accept().await.unwrap();
-        let mut greeting = [0u8; 4];
-        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut greeting)
+        let mut req = [0u8; 512];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut req)
             .await
             .unwrap();
-        assert!(n >= 2 && greeting[0] == 0x05, "expected SOCKS5 greeting");
+        let text = std::str::from_utf8(&req[..n]).unwrap_or("");
+        assert!(
+            text.starts_with("GET http://unreachable.invalid/a.torrent HTTP/1.1"),
+            "expected HTTP proxy request line, got: {text:?}"
+        );
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("proxy-authorization: basic "),
+            "expected Basic Proxy-Authorization header, got: {text:?}"
+        );
     });
     let http_err = client
         .add_torrent(
@@ -636,10 +669,10 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     assert!(http_err.is_err());
     tokio::time::timeout(Duration::from_secs(5), proxy_accept)
         .await
-        .expect("HTTP request did not connect to configured IPv4 socks5h proxy")
+        .expect("HTTP request did not connect to configured IPv4 http proxy")
         .unwrap();
 
-    // Also prove `socks5h://user:password@[::1]:port` actually reaches the IPv6 loopback proxy.
+    // Also prove `http://user:password@[::1]:port` actually reaches the IPv6 loopback proxy.
     let fake_v6_proxy = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -652,7 +685,7 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
             disable_local_service_discovery: true,
             network: Some(CustomNetworkOptions {
                 network: fake_network.clone(),
-                http_proxy_url: format!("socks5h://pulli:secret@[::1]:{fake_v6_port}"),
+                http_proxy_url: format!("http://pulli:secret@[::1]:{fake_v6_port}"),
             }),
             ..Default::default()
         },
@@ -661,13 +694,14 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     .unwrap();
     let v6_accept = tokio::spawn(async move {
         let (mut stream, _) = fake_v6_proxy.accept().await.unwrap();
-        let mut greeting = [0u8; 4];
-        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut greeting)
+        let mut req = [0u8; 512];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut req)
             .await
             .unwrap();
+        let text = std::str::from_utf8(&req[..n]).unwrap_or("");
         assert!(
-            n >= 2 && greeting[0] == 0x05,
-            "expected SOCKS5 greeting on [::1]"
+            text.starts_with("GET http://unreachable.invalid/b.torrent HTTP/1.1"),
+            "expected HTTP proxy request line on [::1], got: {text:?}"
         );
     });
     let v6_http_err = v6_client
@@ -679,7 +713,7 @@ async fn test_custom_network_loopback_download_and_http_proxy_isolation() {
     assert!(v6_http_err.is_err());
     tokio::time::timeout(Duration::from_secs(5), v6_accept)
         .await
-        .expect("HTTP request did not connect to configured [::1] socks5h proxy")
+        .expect("HTTP request did not connect to configured [::1] http proxy")
         .unwrap();
     v6_client.stop().await;
 

@@ -426,10 +426,10 @@ impl Default for DhtSessionConfig {
 ///
 /// Pairing both fields guarantees a session cannot set a custom network
 /// without also confining HTTP(S) traffic (web trackers, `.torrent` URLs,
-/// blocklists, allowlists) to an explicit local `socks5h` loopback proxy.
+/// blocklists, allowlists) to an explicit local `http` or `socks5h` loopback proxy.
 pub struct CustomNetworkOptions {
     pub network: Arc<dyn librqbit_core::network::Network>,
-    /// Must be a `socks5h://` URL targeting a literal loopback IP and non-zero port.
+    /// Must be an `http://` or `socks5h://` URL targeting a literal loopback IP and non-zero port.
     pub http_proxy_url: String,
 }
 
@@ -463,7 +463,7 @@ pub enum CustomNetworkConfigError {
     #[error("SessionPersistenceConfig::Postgres is not supported with a custom network")]
     PostgresPersistenceUnsupported,
     #[error(
-        "CustomNetworkOptions::http_proxy_url must use socks5h on a literal loopback IP with a non-zero port"
+        "CustomNetworkOptions::http_proxy_url must use http or socks5h on a literal loopback IP with a non-zero port"
     )]
     InvalidHttpProxyUrl,
 }
@@ -473,7 +473,7 @@ fn validate_custom_http_proxy(
 ) -> Result<reqwest::Proxy, CustomNetworkConfigError> {
     let parsed = url::Url::parse(http_proxy_url)
         .map_err(|_| CustomNetworkConfigError::InvalidHttpProxyUrl)?;
-    if parsed.scheme() != "socks5h" {
+    if !matches!(parsed.scheme(), "http" | "socks5h") {
         return Err(CustomNetworkConfigError::InvalidHttpProxyUrl);
     }
     let is_literal_loopback = match parsed.host() {
