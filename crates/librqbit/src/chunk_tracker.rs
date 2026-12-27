@@ -387,6 +387,11 @@ impl ChunkTracker {
         self.get_hns().finished()
     }
 
+    /// True only when every piece of the whole torrent is verified (ignoring `only_files`).
+    pub(crate) fn is_whole_torrent_finished(&self) -> bool {
+        self.hns.have_bytes >= self.lengths.total_length()
+    }
+
     pub fn per_file_have_bytes(&self) -> &[u64] {
         &self.per_file_bytes
     }

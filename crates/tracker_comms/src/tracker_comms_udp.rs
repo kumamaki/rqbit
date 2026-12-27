@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::CStr,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -18,9 +19,10 @@ use rand::RngExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, debug_span, trace, warn};
 
+use crate::tracker_comms_http::MAX_PEERS_PER_RESPONSE;
+
 const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
-// const ACTION_SCRAPE: u32 = 2;
 const ACTION_ERROR: u32 = 3;
 
 pub const EVENT_NONE: u32 = 0;
@@ -33,11 +35,26 @@ const CONNECTION_ID_MAGIC: ConnectionId = 0x41727101980;
 
 pub type TransactionId = u32;
 
+const DEFAULT_UDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub fn new_transaction_id() -> TransactionId {
     rand::rng().random()
 }
 
-#[derive(Debug)]
+/// Typed failure returned by [`UdpTrackerClient::announce`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UdpTrackerError {
+    #[error("UDP tracker timed out")]
+    TimedOut,
+    #[error("UDP tracker unreachable ({0:?})")]
+    Unreachable(io::ErrorKind),
+    #[error("UDP tracker refused request")]
+    Refused(String),
+    #[error("bad response from UDP tracker")]
+    BadResponse,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct AnnounceFields {
     pub info_hash: Id20,
     pub peer_id: Id20,
@@ -107,20 +124,28 @@ impl Request {
 #[derive(Debug)]
 pub struct AnnounceResponse {
     pub interval: u32,
-    #[allow(dead_code)]
     pub leechers: u32,
-    #[allow(dead_code)]
     pub seeders: u32,
     pub addrs: Vec<SocketAddr>,
 }
 
-#[derive(Debug)]
 pub enum Response {
     Connect(ConnectionId),
     Announce(AnnounceResponse),
-    #[allow(dead_code)]
     Error(String),
     Unknown,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(id) => f.debug_tuple("Connect").field(id).finish(),
+            Self::Announce(resp) => f.debug_tuple("Announce").field(resp).finish(),
+            // Raw UDP ACTION_ERROR text can echo a tracker passkey before URL-based redaction.
+            Self::Error(msg) => write!(f, "Error(<{} bytes>)", msg.len()),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 fn split_slice(s: &[u8], first_len: usize) -> Option<(&[u8], &[u8])> {
@@ -169,7 +194,7 @@ impl Response {
         let response = match Self::parse_response(action, is_ipv6, buf) {
             Ok(r) => r,
             Err(e) => {
-                debug!("error parsing: {e:#}");
+                debug!("error parsing UDP tracker response: {e:#}");
                 Response::Unknown
             }
         };
@@ -189,8 +214,16 @@ impl Response {
                 let (interval, b) = u32::parse_num(buf).context("can't parse interval")?;
                 let (leechers, b) = u32::parse_num(b).context("can't parse leechers")?;
                 let (seeders, mut b) = u32::parse_num(b).context("can't parse seeders")?;
-                let mut addrs = Vec::new();
-                while !b.is_empty() {
+                let peer_stride = if is_ipv6 { 18 } else { 6 };
+                if !b.len().is_multiple_of(peer_stride) {
+                    bail!(
+                        "UDP announce peer payload length {} is not a multiple of {peer_stride}",
+                        b.len()
+                    );
+                }
+                let peer_count = (b.len() / peer_stride).min(MAX_PEERS_PER_RESPONSE);
+                let mut addrs = Vec::with_capacity(peer_count);
+                for _ in 0..peer_count {
                     let (addr, b2) = if is_ipv6 {
                         let (ip, b2) = u128::parse_num(b)?;
                         (IpAddr::V6(Ipv6Addr::from(ip)), b2)
@@ -204,7 +237,8 @@ impl Response {
                     b = b2;
                     addrs.push(SocketAddr::new(addr, port));
                 }
-                buf = b;
+                // Consume any peers past MAX_PEERS_PER_RESPONSE (already stride-validated).
+                buf = &[];
                 Response::Announce(AnnounceResponse {
                     interval,
                     leechers,
@@ -213,13 +247,11 @@ impl Response {
                 })
             }
             ACTION_ERROR => {
-                let msg = CStr::from_bytes_with_nul(buf)
-                    .ok()
-                    .and_then(|s| s.to_str().ok())
-                    .or_else(|| std::str::from_utf8(buf).ok())
-                    .unwrap_or("<invalid UTF-8>")
-                    .to_owned();
-                return Ok(Response::Error(msg));
+                let raw = CStr::from_bytes_until_nul(buf)
+                    .map(|s| s.to_bytes())
+                    .unwrap_or(buf);
+                // Preserve full datagram text so URL-based passkey redaction runs before 512-byte truncation.
+                return Ok(Response::Error(String::from_utf8_lossy(raw).into_owned()));
             }
             _ => bail!("unsupported action {action}"),
         };
@@ -401,14 +433,18 @@ impl UdpTrackerClient {
         }
     }
 
-    async fn get_connection_id(&self, addr: SocketAddr) -> anyhow::Result<ConnectionId> {
+    async fn get_connection_id(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<ConnectionId, UdpTrackerError> {
         if let Some(m) = self.state.locked.read().connections.get(&addr)
             && m.created.elapsed() < Duration::from_secs(60)
         {
             return Ok(m.id);
         }
 
-        let response = self.request(addr, Request::Connect).await?;
+        let response = self.request(addr, Request::Connect, timeout).await?;
         match response {
             Response::Connect(connection_id) => {
                 self.state.locked.write().connections.insert(
@@ -420,42 +456,50 @@ impl UdpTrackerClient {
                 );
                 Ok(connection_id)
             }
-            _ => anyhow::bail!("expected connect response"),
+            _ => Err(UdpTrackerError::BadResponse),
         }
     }
 
-    async fn request(&self, addr: SocketAddr, request: Request) -> anyhow::Result<Response> {
+    async fn request(
+        &self,
+        addr: SocketAddr,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<Response, UdpTrackerError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let tid_g = self.reserve_transaction_id(tx)?;
 
         let mut write_buf = [0u8; 1024];
-        let len = request.serialize(tid_g.tid, &mut write_buf)?;
+        let len = request
+            .serialize(tid_g.tid, &mut write_buf)
+            .map_err(|_| UdpTrackerError::BadResponse)?;
         self.state
             .sock
             .send_to(&write_buf[..len], addr)
             .await
-            .with_context(|| format!("error sending to {addr:?}"))?;
+            .map_err(|err| match err {
+                UdpError::Closed => UdpTrackerError::Unreachable(io::ErrorKind::BrokenPipe),
+                UdpError::Datagram(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    UdpTrackerError::TimedOut
+                }
+                UdpError::Datagram(e) => UdpTrackerError::Unreachable(e.kind()),
+            })?;
 
-        let response = tokio::time::timeout(Duration::from_secs(10), rx)
+        let response = tokio::time::timeout(timeout, rx)
             .await
-            .context("timeout connecting")?
-            .context("sender dead")?;
-        match &response {
-            Response::Error(e) => {
-                anyhow::bail!("remote errored: {e}")
-            }
-            Response::Unknown => {
-                anyhow::bail!("remote replied with something we could not parse")
-            }
-            _ => {}
+            .map_err(|_| UdpTrackerError::TimedOut)?
+            .map_err(|_| UdpTrackerError::Unreachable(io::ErrorKind::BrokenPipe))?;
+        match response {
+            Response::Error(msg) => Err(UdpTrackerError::Refused(msg)),
+            Response::Unknown => Err(UdpTrackerError::BadResponse),
+            other => Ok(other),
         }
-        Ok(response)
     }
 
     fn reserve_transaction_id(
         &self,
         tx: tokio::sync::oneshot::Sender<Response>,
-    ) -> anyhow::Result<TransactionIdGuard<'_>> {
+    ) -> Result<TransactionIdGuard<'_>, UdpTrackerError> {
         let mut g = self.state.locked.write();
         for _ in 0..10 {
             let t = new_transaction_id();
@@ -470,20 +514,30 @@ impl UdpTrackerClient {
                 }
             }
         }
-        bail!("cant generate transaction id")
+        Err(UdpTrackerError::Unreachable(io::ErrorKind::Other))
     }
 
     pub async fn announce(
         &self,
         tracker: SocketAddr,
         fields: AnnounceFields,
-    ) -> anyhow::Result<AnnounceResponse> {
-        let connection_id = self.get_connection_id(tracker).await?;
+    ) -> Result<AnnounceResponse, UdpTrackerError> {
+        self.announce_with_timeout(tracker, fields, DEFAULT_UDP_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub async fn announce_with_timeout(
+        &self,
+        tracker: SocketAddr,
+        fields: AnnounceFields,
+        timeout: Duration,
+    ) -> Result<AnnounceResponse, UdpTrackerError> {
+        let connection_id = self.get_connection_id(tracker, timeout).await?;
         let request = Request::Announce(connection_id, fields);
-        let response = self.request(tracker, request).await?;
+        let response = self.request(tracker, request, timeout).await?;
         match response {
             Response::Announce(r) => Ok(r),
-            other => bail!("unexpected response {other:?}, expected announce"),
+            _ => Err(UdpTrackerError::BadResponse),
         }
     }
 }
@@ -503,7 +557,28 @@ mod tests {
     fn test_parse_announce() {
         let b = include_bytes!("../resources/test/udp-tracker-announce-response.bin");
         let (tid, response) = Response::parse(b, false).unwrap();
-        dbg!(tid, response);
+        assert!(matches!(response, Response::Announce(_)));
+        let _ = tid;
+    }
+
+    #[test]
+    fn test_parse_announce_caps_peers() {
+        let count = MAX_PEERS_PER_RESPONSE + 25;
+        let mut buf = Vec::with_capacity(20 + count * 6);
+        buf.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        buf.extend_from_slice(&7u32.to_be_bytes());
+        buf.extend_from_slice(&60u32.to_be_bytes());
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&5u32.to_be_bytes());
+        for i in 0..count {
+            buf.extend_from_slice(&[127, 0, 0, 1]);
+            buf.extend_from_slice(&((1000 + (i % 50_000)) as u16).to_be_bytes());
+        }
+        let (_, resp) = Response::parse(&buf, false).unwrap();
+        let Response::Announce(ann) = resp else {
+            panic!("expected announce");
+        };
+        assert_eq!(ann.addrs.len(), MAX_PEERS_PER_RESPONSE);
     }
 
     #[ignore]
@@ -525,9 +600,7 @@ mod tests {
         let (rtid, response) = Response::parse(&read_buf[..size], false).unwrap();
         assert_eq!(tid, rtid);
         let connection_id = match response {
-            Response::Connect(connection_id) => {
-                dbg!(connection_id)
-            }
+            Response::Connect(connection_id) => connection_id,
             other => panic!("unexpected response {:?}", other),
         };
 
@@ -543,7 +616,7 @@ mod tests {
                 left: 0,
                 uploaded: 0,
                 event: EVENT_NONE,
-                key: 0, // whatever that is?
+                key: 0,
                 port: 24563,
             },
         );
@@ -562,15 +635,9 @@ mod tests {
             f.write_all(&read_buf[..size]).unwrap();
         }
 
-        dbg!(&read_buf[..size]);
         let (rtid, response) = Response::parse(&read_buf[..size], false).unwrap();
         assert_eq!(tid, rtid);
-        match response {
-            Response::Announce(r) => {
-                dbg!(r);
-            }
-            other => panic!("unexpected response {:?}", other),
-        }
+        assert!(matches!(response, Response::Announce(_)));
     }
 
     type RecvItem = Result<(Vec<u8>, SocketAddr), UdpError>;
@@ -718,11 +785,13 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let v4_tracker: SocketAddr = ([127, 0, 0, 1], 6969).into();
-        let conn_id =
-            tokio::time::timeout(Duration::from_secs(2), client.get_connection_id(v4_tracker))
-                .await
-                .expect("reader should still answer after a single datagram error")
-                .unwrap();
+        let conn_id = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get_connection_id(v4_tracker, DEFAULT_UDP_REQUEST_TIMEOUT),
+        )
+        .await
+        .expect("reader should still answer after a single datagram error")
+        .unwrap();
         assert_eq!(conn_id, 0x1122334455667788);
 
         // Closing the UDP socket ends the background task without cancelling the token.
@@ -754,7 +823,7 @@ mod tests {
             resolved: vec![v6, v4],
         });
 
-        let resolved = crate::tracker_comms::udp_tracker_to_socket_addrs(
+        let resolved = crate::protocol::udp_tracker_to_socket_addrs(
             url::Host::Domain("tracker.test"),
             6969,
             Some(&net),
@@ -763,10 +832,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             resolved,
-            crate::tracker_comms::UdpTrackerResolveResult::One(addr) if addr == v4
+            crate::protocol::UdpTrackerResolveResult::One(addr) if addr == v4
         ));
 
-        // Literal IPv6 UDP tracker exits immediately without sending anything.
+        // Literal IPv6 UDP tracker never sends a datagram when IPv6 is unsupported.
         let token = CancellationToken::new();
         let client = UdpTrackerClient::new_with_network(token.clone(), net)
             .await
@@ -787,25 +856,36 @@ mod tests {
             }
         }
 
-        let mut stream = crate::TrackerComms::start(
-            Id20::default(),
-            Id20::default(),
-            std::collections::HashSet::from(["udp://[::1]:6969/announce".parse().unwrap()]),
-            Box::new(()),
-            None,
-            6881,
-            Arc::new(NoopHttpClient),
-            client,
-        )
-        .unwrap();
-        let item = tokio::time::timeout(
-            Duration::from_secs(2),
-            futures::StreamExt::next(&mut stream),
-        )
-        .await
-        .expect("literal IPv6 tracker monitor should exit immediately");
-        assert!(item.is_none());
+        let trackers = crate::TorrentTrackers::new(
+            vec!["udp://[::1]:6969/announce".parse().unwrap()],
+            Vec::new(),
+            crate::TrackerCommsParams {
+                info_hash: Id20::default(),
+                peer_id: Id20::default(),
+                stats: Box::new(()),
+                force_interval: None,
+                announce_port: 6881,
+                http_client: Arc::new(NoopHttpClient),
+                udp_client: client,
+                session_cancel: token.clone(),
+                enabled: true,
+                is_private: false,
+            },
+        );
+        let mut stream = trackers.start();
+        tokio::task::yield_now().await;
         assert!(sock.send_targets.lock().is_empty());
+        let statuses = trackers.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            statuses[0].state,
+            crate::TrackerState::Failing {
+                reason: crate::TrackerFailureReason::Unreachable
+            }
+        );
+        let stopped = trackers.stop(None);
+        assert!(stopped.wait(Duration::from_secs(1)).await);
+        assert!(futures::StreamExt::next(&mut stream).await.is_none());
         token.cancel();
     }
 }

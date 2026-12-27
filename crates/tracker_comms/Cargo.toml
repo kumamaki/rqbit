@@ -17,10 +17,8 @@ default-http-client = ["dep:reqwest"]
 tokio.workspace = true
 anyhow.workspace = true
 futures.workspace = true
-async-stream.workspace = true
 buffers.workspace = true
 librqbit-core.workspace = true
-byteorder.workspace = true
 serde.workspace = true
 serde_derive.workspace = true
 urlencoding.workspace = true
@@ -32,6 +30,11 @@ url.workspace = true
 parking_lot.workspace = true
 tokio-util.workspace = true
 librqbit-dualstack-sockets.workspace = true
-backon.workspace = true
 itertools.workspace = true
 serde_with.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }

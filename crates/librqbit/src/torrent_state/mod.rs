@@ -109,7 +109,7 @@ pub(crate) struct ManagedTorrentLocked {
 
 #[derive(Default)]
 pub(crate) struct ManagedTorrentOptions {
-    pub force_tracker_interval: Option<Duration>,
+    pub disable_trackers: bool,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
@@ -184,6 +184,7 @@ pub struct ManagedTorrentShared {
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
+    pub(crate) announcer: Arc<tracker_comms::TorrentTrackers>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -250,6 +251,83 @@ impl ManagedTorrent {
         self.shared.info_hash
     }
 
+    /// Snapshot of every configured tracker's state, counts, and next announce time.
+    pub fn trackers(&self) -> Vec<tracker_comms::TrackerStatus> {
+        self.shared.announcer.statuses()
+    }
+
+    /// Requests an immediate announce for eligible trackers, respecting `min_interval`.
+    pub fn reannounce(&self) -> tracker_comms::ReannounceResult {
+        self.shared.announcer.reannounce()
+    }
+
+    /// Replaces the set of `Added` trackers while leaving `Torrent`-origin
+    /// trackers untouched. Refused on private torrents.
+    pub fn set_added_trackers(
+        &self,
+        trackers: impl IntoIterator<Item = url::Url>,
+    ) -> Result<(), tracker_comms::SetTrackersError> {
+        if let Some(stopped) = self.shared.announcer.set_added_trackers(trackers)?
+            && let Some(session) = self.shared.session.upgrade()
+        {
+            session.record_stopped(stopped);
+        }
+        Ok(())
+    }
+
+    /// Suppresses future `stopped` announces for this torrent and cancels any
+    /// already in flight.
+    pub fn suppress_stopped_announces(&self) {
+        self.shared.announcer.suppress_stopped_announces();
+    }
+
+    /// Waits up to `timeout` for this torrent's in-flight `stopped` announces to finish.
+    pub async fn wait_stopped(&self, timeout: Duration) -> bool {
+        self.shared.announcer.wait_stopped(timeout).await
+    }
+
+    pub(crate) fn tracker_stats(&self) -> tracker_comms::TrackerCommsStats {
+        let Some(metadata) = self.metadata.load_full() else {
+            return tracker_comms::TrackerCommsStats::Unknown;
+        };
+        let total_length = metadata.info.lengths().total_length();
+        let g = self.locked.read();
+        match &g.state {
+            ManagedTorrentState::Live(live) => {
+                let have_bytes = live
+                    .get_hns()
+                    .map(|h| h.have_bytes)
+                    .unwrap_or_else(|| live.get_approx_have_bytes());
+                tracker_comms::TrackerCommsStats::Known {
+                    uploaded_bytes: live.get_uploaded_bytes(),
+                    downloaded_bytes: live.get_downloaded_bytes(),
+                    left_bytes: total_length.saturating_sub(have_bytes),
+                }
+            }
+            ManagedTorrentState::Paused(paused) => tracker_comms::TrackerCommsStats::Known {
+                uploaded_bytes: 0,
+                downloaded_bytes: 0,
+                left_bytes: total_length.saturating_sub(paused.hns().have_bytes),
+            },
+            ManagedTorrentState::Initializing(_)
+            | ManagedTorrentState::Error(_)
+            | ManagedTorrentState::None => tracker_comms::TrackerCommsStats::Known {
+                uploaded_bytes: 0,
+                downloaded_bytes: 0,
+                left_bytes: total_length,
+            },
+        }
+    }
+
+    pub(crate) fn stop_announcer(&self) -> tracker_comms::StoppedAnnounces {
+        let final_stats = self.tracker_stats();
+        let handle = self.shared.announcer.stop(Some(final_stats));
+        if let Some(session) = self.shared.session.upgrade() {
+            session.record_stopped(handle.clone());
+        }
+        handle
+    }
+
     pub fn only_files(&self) -> Option<Vec<usize>> {
         self.locked.read().only_files.clone()
     }
@@ -299,6 +377,7 @@ impl ManagedTorrent {
     }
 
     fn stop_with_error(&self, error: anyhow::Error) {
+        let _ = self.stop_announcer();
         let mut g = self.locked.write();
 
         match g.state.take() {
@@ -392,8 +471,20 @@ impl ManagedTorrent {
                                     }
 
                                     g.state = ManagedTorrentState::Paused(paused);
+                                    let effective_start_paused = g.paused || start_paused;
                                     t.state_change_notify.notify_waiters();
-                                    _start(&t, peer_rx, start_paused, session, Some(g), token)
+                                    _start(
+                                        &t,
+                                        if effective_start_paused {
+                                            None
+                                        } else {
+                                            peer_rx
+                                        },
+                                        effective_start_paused,
+                                        session,
+                                        Some(g),
+                                        token,
+                                    )
                                 }
                                 Err(err) => {
                                     if init.is_pause_requested() {
@@ -402,6 +493,7 @@ impl ManagedTorrent {
                                         return Ok(());
                                     }
 
+                                    let _ = t.stop_announcer();
                                     let result = anyhow::anyhow!("{:?}", err);
                                     t.locked.write().state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
@@ -420,9 +512,11 @@ impl ManagedTorrent {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let live = TorrentStateLive::new(paused, tx, token.clone())?;
                     g.state = ManagedTorrentState::Live(live.clone());
+                    drop(g);
                     t.state_change_notify.notify_waiters();
 
                     spawn_fatal_errors_receiver(t, rx, token);
+                    let peer_rx = peer_rx.or_else(|| session.make_peer_rx_managed_torrent(t, true));
                     if let Some(peer_rx) = peer_rx {
                         spawn_peer_adder(&live, peer_rx);
                     }
@@ -474,30 +568,40 @@ impl ManagedTorrent {
 
     /// Pause the torrent if it's live.
     pub(crate) fn pause(&self) -> anyhow::Result<()> {
-        let mut g = self.locked.write();
-        match &g.state {
-            ManagedTorrentState::Live(live) => {
-                let paused = live.pause()?;
-                g.state = ManagedTorrentState::Paused(paused);
-                g.paused = true;
-                self.state_change_notify.notify_waiters();
-                Ok(())
+        let final_stats = self.tracker_stats();
+        let result = {
+            let mut g = self.locked.write();
+            match &g.state {
+                ManagedTorrentState::Live(live) => {
+                    let paused = live.pause()?;
+                    g.state = ManagedTorrentState::Paused(paused);
+                    g.paused = true;
+                    self.state_change_notify.notify_waiters();
+                    Ok(())
+                }
+                ManagedTorrentState::Initializing(init) => {
+                    let init = init.clone();
+                    g.paused = true;
+                    init.request_pause();
+                    self.state_change_notify.notify_waiters();
+                    Ok(())
+                }
+                ManagedTorrentState::Paused(_) => {
+                    bail!("torrent is already paused");
+                }
+                ManagedTorrentState::Error(_) => {
+                    bail!("can't pause torrent in error state")
+                }
+                ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
             }
-            ManagedTorrentState::Initializing(init) => {
-                let init = init.clone();
-                g.paused = true;
-                init.request_pause();
-                self.state_change_notify.notify_waiters();
-                Ok(())
+        };
+        if result.is_ok() {
+            let handle = self.shared.announcer.stop(Some(final_stats));
+            if let Some(session) = self.shared.session.upgrade() {
+                session.record_stopped(handle);
             }
-            ManagedTorrentState::Paused(_) => {
-                bail!("torrent is already paused");
-            }
-            ManagedTorrentState::Error(_) => {
-                bail!("can't pause torrent in error state")
-            }
-            ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
         }
+        result
     }
 
     /// Get stats.

@@ -13,12 +13,37 @@ use librqbit_core::{
     hash_id::Id20,
 };
 
-#[derive(Clone, Copy)]
+/// Upper bound on peers accepted from a single tracker response (HTTP or UDP).
+pub const MAX_PEERS_PER_RESPONSE: usize = 1_000;
+
+/// Upper bound in UTF-8 bytes on tracker warning or failure text.
+pub const MAX_TRACKER_TEXT_BYTES: usize = 512;
+
+/// Upper bound in bytes on an HTTP tracker response body.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper bound in bytes on a `tracker id` echoed back to an HTTP tracker.
+pub const MAX_TRACKER_ID_LEN: usize = 1_024;
+
+/// Decodes tracker-supplied text safely as UTF-8, trims whitespace, and caps
+/// its length to [`MAX_TRACKER_TEXT_BYTES`] on a valid char boundary.
+pub(crate) fn sanitize_tracker_text(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_TRACKER_TEXT_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_TRACKER_TEXT_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackerRequestEvent {
     Started,
-    #[allow(dead_code)]
     Stopped,
-    #[allow(dead_code)]
     Completed,
 }
 
@@ -70,7 +95,7 @@ impl<'a, AddrType> Peers<'a, AddrType>
 where
     AddrType: CompactSerialize + CompactSerializeFixedLen + Copy + Into<SocketAddr>,
 {
-    fn iter(&self) -> impl Iterator<Item = SocketAddr> {
+    fn iter(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         match self {
             Peers::DictPeers(a) => Either::Left(a.iter().copied()),
             Peers::Compact(l) => Either::Right(l.iter().map(Into::into)),
@@ -114,7 +139,9 @@ where
             {
                 let mut addrs = Vec::new();
                 while let Some(peer) = seq.next_element::<DictPeer>()? {
-                    addrs.push(SocketAddr::from((peer.ip, peer.port)))
+                    if addrs.len() < MAX_PEERS_PER_RESPONSE {
+                        addrs.push(SocketAddr::from((peer.ip, peer.port)));
+                    }
                 }
                 Ok(Peers::DictPeers(addrs))
             }
@@ -134,30 +161,27 @@ where
 
 #[derive(Deserialize, Debug)]
 pub struct TrackerResponse<'a> {
-    #[allow(dead_code)]
     #[serde(rename = "warning message", borrow)]
     pub warning_message: Option<ByteBuf<'a>>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub complete: u64,
-    pub interval: u64,
-    #[allow(dead_code)]
+    pub complete: Option<u64>,
+    pub interval: Option<u64>,
     #[serde(rename = "min interval")]
     pub min_interval: Option<u64>,
-    #[allow(dead_code)]
+    #[serde(rename = "tracker id", borrow)]
     pub tracker_id: Option<ByteBuf<'a>>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub incomplete: u64,
-    #[serde(borrow)]
+    pub incomplete: Option<u64>,
+    #[serde(default, borrow)]
     pub peers: Peers<'a, SocketAddrV4>,
     #[serde(default, borrow)]
     pub peers6: Peers<'a, SocketAddrV6>,
 }
 
 impl TrackerResponse<'_> {
-    pub fn iter_peers(&self) -> impl Iterator<Item = SocketAddr> {
-        self.peers.iter().chain(self.peers6.iter())
+    pub fn iter_peers(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.peers
+            .iter()
+            .chain(self.peers6.iter())
+            .take(MAX_PEERS_PER_RESPONSE)
     }
 }
 
@@ -198,7 +222,8 @@ impl TrackerRequest<'_> {
             write!(s, "&key={key}").unwrap();
         }
         if let Some(trackerid) = &self.trackerid {
-            write!(s, "&trackerid={trackerid}").unwrap();
+            s.push_str("&trackerid=");
+            s.push_str(u::encode(trackerid).as_ref());
         }
         s
     }
@@ -228,11 +253,12 @@ mod tests {
             key: None,
             trackerid: None,
         };
-        dbg!(request.as_querystring());
+        let qs = request.as_querystring();
+        assert!(qs.contains("&event=started&"));
     }
 
     #[test]
-    fn test_parse_tracker_response_compact() {
+    fn test_parse_tracker_response_compact_and_cap() {
         let data = b"d8:intervali1800e5:peers6:iiiipp6:peers618:iiiiiiiiiiiiiiiippe";
         let response = bencode::from_bytes::<TrackerResponse>(data).unwrap();
         assert_eq!(
@@ -244,13 +270,22 @@ mod tests {
                     .unwrap()
             ]
         );
-        dbg!(response);
+        assert_eq!(response.complete, None);
+        assert_eq!(response.incomplete, None);
+
+        // Compact list larger than MAX_PEERS_PER_RESPONSE is bounded.
+        let count = MAX_PEERS_PER_RESPONSE + 50;
+        let peer_bytes = vec![127u8; count * 6];
+        let mut raw = format!("d8:intervali60e5:peers{}:", peer_bytes.len()).into_bytes();
+        raw.extend_from_slice(&peer_bytes);
+        raw.push(b'e');
+        let bounded = bencode::from_bytes::<TrackerResponse>(&raw).unwrap();
+        assert_eq!(bounded.iter_peers().count(), MAX_PEERS_PER_RESPONSE);
     }
 
     #[test]
     fn parse_peers_dict() {
         let buf = b"ld2:ip9:127.0.0.14:porti100eed2:ip39:6969:6969:6969:6969:6969:6969:6969:69694:porti101eee";
-        dbg!(bencode::dyn_from_bytes::<ByteBuf>(buf).unwrap());
         let peers = bencode::from_bytes::<Peers<SocketAddrV4>>(buf).unwrap();
         assert_eq!(
             peers.iter().collect::<Vec<_>>(),
@@ -261,5 +296,14 @@ mod tests {
                     .unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_tracker_text_truncates_on_utf8_boundary() {
+        let long = "é".repeat(MAX_TRACKER_TEXT_BYTES);
+        let capped = sanitize_tracker_text(long.as_bytes());
+        assert!(capped.len() <= MAX_TRACKER_TEXT_BYTES);
+        assert!(capped.is_char_boundary(capped.len()));
+        assert!(!capped.is_empty());
     }
 }

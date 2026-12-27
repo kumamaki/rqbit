@@ -5,8 +5,8 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -43,7 +43,7 @@ use crate::{
 use anyhow::{Context, bail};
 use arc_swap::ArcSwapOption;
 use bencode::bencode_serialize_to_writer;
-use buffers::{ByteBuf, ByteBufOwned};
+use buffers::ByteBufOwned;
 use bytes::Bytes;
 use clone_to_owned::CloneToOwned;
 use dht::{Dht, DhtBuilder, DhtConfig, DhtPersistenceConfig, Id20, PersistentDht, dht_listen_addr};
@@ -64,13 +64,16 @@ use librqbit_core::{
 };
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use librqbit_utp::BindDevice;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use peer_binary_protocol::Handshake;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{
+    STOPPED_ANNOUNCE_TIMEOUT, StoppedAnnounces, TorrentTrackers, TrackerCommsParams,
+    UdpTrackerClient,
+};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -82,10 +85,7 @@ struct ParsedTorrentFile {
 }
 
 fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
-    trace!(
-        "all fields in torrent: {:#?}",
-        bencode::dyn_from_bytes::<ByteBuf>(&bytes)
-    );
+    trace!(bytes = bytes.len(), "parsing torrent metainfo");
     let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes)?;
     Ok(ParsedTorrentFile {
         meta: parsed.clone_to_owned(Some(&bytes)),
@@ -124,6 +124,12 @@ pub struct Session {
     // Lifecycle management
     cancellation_token: CancellationToken,
     _cancellation_token_drop_guard: DropGuard,
+    listener_cancel: CancellationToken,
+    listener_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    suppressed_stopped: AtomicBool,
+    active_stopped: Mutex<Vec<StoppedAnnounces>>,
+    #[cfg(test)]
+    resolving_announcers: Mutex<HashMap<Id20, Weak<TorrentTrackers>>>,
 
     // Runtime settings
     output_folder: PathBuf,
@@ -783,7 +789,8 @@ pub(crate) struct CheckedIncomingConnection {
 struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
-    trackers: Vec<url::Url>,
+    torrent_trackers: Vec<url::Url>,
+    added_trackers: Vec<url::Url>,
     name: Option<String>,
 }
 
@@ -837,6 +844,7 @@ impl Session {
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
             let token = opts.cancellation_token.take().unwrap_or_default();
+            let listener_cancel = token.child_token();
 
             #[cfg(feature = "disable-upload")]
             if opts.disable_upload {
@@ -856,7 +864,7 @@ impl Session {
                     listen_opts
                         .start(
                             opts.root_span.as_ref().and_then(|s| s.id()),
-                            token.child_token(),
+                            listener_cancel.clone(),
                             bind_device.as_ref(),
                         )
                         .await
@@ -1074,6 +1082,12 @@ impl Session {
                 db: RwLock::new(Default::default()),
                 _cancellation_token_drop_guard: token.clone().drop_guard(),
                 cancellation_token: token,
+                listener_cancel,
+                listener_tasks: Mutex::new(Vec::new()),
+                suppressed_stopped: AtomicBool::new(false),
+                active_stopped: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                resolving_announcers: Mutex::new(HashMap::new()),
                 announce_port: listen_result.as_ref().and_then(|l| l.announce_port),
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
@@ -1103,32 +1117,44 @@ impl Session {
                 if let Some(tcp) = listen.tcp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
-                    session.spawn(
-                        debug_span!(parent: session.rs(), "tcp_listen", addr = ?listen.addr),
-                        "tcp_listen",
-                        {
-                            let this = session.clone();
-                            async move {
-                                this.task_listener(tcp, max_pending_incoming_handshake_checks)
-                                    .await
+                    let this = session.clone();
+                    let cancel = session.listener_cancel.clone();
+                    let span = debug_span!(parent: session.rs(), "tcp_listen", addr = ?listen.addr);
+                    let handle = tokio::spawn(
+                        async move {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {}
+                                res = this.task_listener(tcp, max_pending_incoming_handshake_checks) => {
+                                    if let Err(e) = res {
+                                        debug!("tcp_listen exited with error: {e:#}");
+                                    }
+                                }
                             }
-                        },
+                        }
+                        .instrument(span),
                     );
+                    session.listener_tasks.lock().push(handle);
                 }
                 if let Some(utp) = listen.utp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
-                    session.spawn(
-                        debug_span!(parent: session.rs(), "utp_listen", addr = ?listen.addr),
-                        "utp_listen",
-                        {
-                            let this = session.clone();
-                            async move {
-                                this.task_listener(utp, max_pending_incoming_handshake_checks)
-                                    .await
+                    let this = session.clone();
+                    let cancel = session.listener_cancel.clone();
+                    let span = debug_span!(parent: session.rs(), "utp_listen", addr = ?listen.addr);
+                    let handle = tokio::spawn(
+                        async move {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {}
+                                res = this.task_listener(utp, max_pending_incoming_handshake_checks) => {
+                                    if let Err(e) = res {
+                                        debug!("utp_listen exited with error: {e:#}");
+                                    }
+                                }
                             }
-                        },
+                        }
+                        .instrument(span),
                     );
+                    session.listener_tasks.lock().push(handle);
                 }
                 if listen.enable_upnp_port_forwarding
                     && let Some(announce_port) = listen.announce_port
@@ -1137,9 +1163,10 @@ impl Session {
                     {
                         info!(port = announce_port, "starting UPnP port forwarder");
                         let bind_device = bind_device.clone();
-                        session.spawn(
+                        spawn_with_cancel(
                             debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                             "upnp_forward",
+                            session.listener_cancel.clone(),
                             Self::task_upnp_port_forwarder(announce_port, bind_device),
                         );
                     }
@@ -1353,6 +1380,70 @@ impl Session {
         self.root_span.as_ref().and_then(|s| s.id())
     }
 
+    /// Releases the inbound TCP/uTP listeners immediately so their bound port
+    /// can be bound again while the session (and any in-flight `stopped`
+    /// announces) stays alive.
+    pub async fn close_listener(&self) {
+        self.listener_cancel.cancel();
+        self.connector.clear_utp_socket();
+        let handles = std::mem::take(&mut *self.listener_tasks.lock());
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    /// Suppresses future `stopped` announces across the session and cancels any
+    /// already in flight (for example on tunnel close or immediate app quit).
+    pub fn suppress_stopped_announces(&self) {
+        self.suppressed_stopped.store(true, Ordering::Release);
+        let torrents: Vec<ManagedTorrentHandle> =
+            self.db.read().torrents.values().cloned().collect();
+        for torrent in torrents {
+            torrent.suppress_stopped_announces();
+        }
+        let active = std::mem::take(&mut *self.active_stopped.lock());
+        for handle in active {
+            handle.cancel();
+        }
+    }
+
+    /// Waits up to `timeout` for every in-flight `stopped` announce spawned by
+    /// this session to finish. Returns `true` if all completed in time.
+    pub async fn wait_stopped(&self, timeout: Duration) -> bool {
+        let handles: Vec<StoppedAnnounces> = self.active_stopped.lock().clone();
+        if handles.is_empty() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut all_finished = true;
+        for handle in handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !handle.wait(remaining).await {
+                all_finished = false;
+            }
+        }
+        all_finished
+    }
+
+    pub(crate) fn record_stopped(&self, handle: StoppedAnnounces) {
+        if self.suppressed_stopped.load(Ordering::Acquire) {
+            handle.cancel();
+            return;
+        }
+        let mut active = self.active_stopped.lock();
+        active.retain(|existing| !existing.is_finished());
+        active.push(handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolving_tracker_statuses(
+        &self,
+        info_hash: Id20,
+    ) -> Option<Vec<tracker_comms::TrackerStatus>> {
+        let weak = self.resolving_announcers.lock().get(&info_hash)?.clone();
+        Some(weak.upgrade()?.statuses())
+    }
+
     /// Stop the session and all managed tasks.
     pub async fn stop(&self) {
         let torrents = self
@@ -1367,9 +1458,11 @@ impl Session {
                 debug!("error pausing torrent: {e:#}");
             }
         }
+        self.close_listener().await;
+        if !self.suppressed_stopped.load(Ordering::Acquire) {
+            let _ = self.wait_stopped(STOPPED_ANNOUNCE_TIMEOUT).await;
+        }
         self.cancellation_token.cancel();
-        // this sucks, but hopefully will be enough
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     /// Run a callback given the currently managed torrents.
@@ -1405,13 +1498,21 @@ impl Session {
                         }
                     }
 
+                    let added_trackers = opts
+                        .trackers
+                        .iter()
+                        .flatten()
+                        .filter_map(|t| url::Url::parse(t).ok())
+                        .collect();
+
                     InternalAddResult {
                         info_hash,
-                        trackers: magnet
+                        torrent_trackers: magnet
                             .trackers
                             .into_iter()
                             .filter_map(|t| url::Url::parse(&t).ok())
                             .collect(),
+                        added_trackers,
                         metadata: None,
                         name: magnet.name,
                     }
@@ -1434,21 +1535,24 @@ impl Session {
                         }
                     };
 
-                    let mut trackers = torrent
+                    let torrent_trackers = torrent
                         .meta
                         .iter_announce()
                         .unique()
                         .filter_map(|tracker| match std::str::from_utf8(tracker.as_ref()) {
-                            Ok(url) => Some(url.to_owned()),
+                            Ok(url) => url::Url::parse(url).ok(),
                             Err(_) => {
                                 warn!("cannot parse tracker url as utf-8, ignoring");
                                 None
                             }
                         })
                         .collect::<Vec<_>>();
-                    if let Some(custom_trackers) = opts.trackers.clone() {
-                        trackers.extend(custom_trackers);
-                    }
+                    let added_trackers = opts
+                        .trackers
+                        .iter()
+                        .flatten()
+                        .filter_map(|t| url::Url::parse(t).ok())
+                        .collect();
 
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
@@ -1457,10 +1561,8 @@ impl Session {
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
-                        trackers: trackers
-                            .iter()
-                            .filter_map(|t| url::Url::parse(t).ok())
-                            .collect(),
+                        torrent_trackers,
+                        added_trackers,
                         name: None,
                     }
                 }
@@ -1523,54 +1625,109 @@ impl Session {
         let InternalAddResult {
             info_hash,
             metadata,
-            trackers,
+            torrent_trackers,
+            mut added_trackers,
             name,
         } = add_res;
 
-        let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        if !opts.list_only
+            && let Some((existing_id, handle)) =
+                self.db.read().torrents.iter().find_map(|(eid, t)| {
+                    if t.info_hash() == info_hash || opts.preferred_id == Some(*eid) {
+                        Some((*eid, t.clone()))
+                    } else {
+                        None
+                    }
+                })
+        {
+            return Ok(AddTorrentResponse::AlreadyManaged(existing_id, handle));
+        }
 
-        let make_peer_rx = || {
-            self.make_peer_rx(
+        let initial_private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        let trackers_enabled = !self.disable_trackers && !opts.disable_trackers;
+
+        if !initial_private && trackers_enabled {
+            added_trackers.extend(self.trackers.iter().cloned());
+        }
+
+        let stats_slot: Arc<RwLock<Weak<ManagedTorrent>>> = Arc::new(RwLock::new(Weak::new()));
+        let announcer = TorrentTrackers::new(
+            torrent_trackers.clone(),
+            added_trackers,
+            TrackerCommsParams {
                 info_hash,
-                trackers.clone(),
-                !opts.paused && !opts.list_only,
-                opts.force_tracker_interval,
-                opts.initial_peers.clone().unwrap_or_default(),
-                private,
-            )
+                peer_id: self.peer_id,
+                stats: Box::new(TorrentStatsSlot(Arc::clone(&stats_slot))),
+                force_interval: opts.force_tracker_interval,
+                announce_port: self.announce_port().unwrap_or(4240),
+                http_client: self.http_client.clone(),
+                udp_client: self.udp_tracker_client.clone(),
+                session_cancel: self.cancellation_token.clone(),
+                enabled: trackers_enabled,
+                is_private: initial_private,
+            },
+        );
+        if self.suppressed_stopped.load(Ordering::Acquire) {
+            announcer.suppress_stopped_announces();
+        }
+        #[cfg(test)]
+        self.resolving_announcers
+            .lock()
+            .insert(info_hash, Arc::downgrade(&announcer));
+
+        let mut announcer_guard = AnnouncerGuard {
+            session: self,
+            #[cfg(test)]
+            info_hash,
+            announcer: Some(announcer.clone()),
         };
 
         let mut seen_peers = Vec::new();
 
-        let (metadata, peer_rx) = {
-            match metadata {
-                Some(metadata) => {
-                    let mut peer_rx = None;
-                    if !opts.paused && !opts.list_only {
-                        peer_rx = make_peer_rx();
-                    }
-                    (metadata, peer_rx)
-                }
-                None => {
-                    let peer_rx = make_peer_rx().context(
+        let (metadata, peer_rx) = match metadata {
+            Some(metadata) => (metadata, None),
+            None => {
+                let started_announcer_for_magnet = announcer.has_active_trackers();
+                let peer_rx = self
+                    .make_peer_rx(
+                        info_hash,
+                        &announcer,
+                        !opts.paused && !opts.list_only,
+                        opts.initial_peers.clone().unwrap_or_default(),
+                        initial_private,
+                        started_announcer_for_magnet,
+                    )
+                    .context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
-                    let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
-                        .await?;
+                let resolved_magnet = self
+                    .resolve_magnet(info_hash, peer_rx, &torrent_trackers, opts.peer_opts)
+                    .await?;
 
-                    // Add back seen_peers into the peer stream, as we consumed some peers
-                    // while resolving the magnet.
-                    seen_peers = resolved_magnet.seen_peers.clone();
-                    let peer_rx = Some(
-                        merge_streams(
-                            resolved_magnet.peer_rx,
-                            futures::stream::iter(resolved_magnet.seen_peers),
-                        )
-                        .boxed(),
-                    );
-                    (resolved_magnet.metadata, peer_rx)
+                if resolved_magnet.metadata.info.info().private
+                    && let Some(stopped) = announcer.mark_private_and_drop_added()
+                {
+                    self.record_stopped(stopped);
                 }
+
+                // Add back seen_peers into the peer stream, as we consumed some peers
+                // while resolving the magnet.
+                seen_peers = resolved_magnet.seen_peers.clone();
+                let peer_rx = if opts.paused || opts.list_only {
+                    None
+                } else {
+                    let base = merge_streams(
+                        resolved_magnet.peer_rx,
+                        futures::stream::iter(resolved_magnet.seen_peers),
+                    )
+                    .boxed();
+                    if !started_announcer_for_magnet && trackers_enabled {
+                        Some(merge_streams(base, announcer.start()).boxed())
+                    } else {
+                        Some(base)
+                    }
+                };
+                (resolved_magnet.metadata, peer_rx)
             }
         };
 
@@ -1638,16 +1795,19 @@ impl Session {
             let span = debug_span!(parent: self.rs(), "torrent", id);
             let peer_opts = self.merge_peer_opts(opts.peer_opts);
             let metadata = Arc::new(metadata);
+            let initial_tracker_urls: HashSet<url::Url> =
+                announcer.statuses().into_iter().map(|s| s.url).collect();
             let minfo = Arc::new(ManagedTorrentShared {
                 id,
                 span,
                 info_hash,
-                trackers: trackers.into_iter().collect(),
+                trackers: initial_tracker_urls,
+                announcer: announcer.clone(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
                 options: ManagedTorrentOptions {
-                    force_tracker_interval: opts.force_tracker_interval,
+                    disable_trackers: opts.disable_trackers,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
@@ -1684,6 +1844,7 @@ impl Session {
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
             });
 
+            *stats_slot.write() = Arc::downgrade(&handle);
             g.add_torrent(handle.clone(), id);
             (handle, metadata)
         };
@@ -1697,9 +1858,14 @@ impl Session {
 
         let _e = managed_torrent.shared.span.clone().entered();
 
-        managed_torrent
-            .start(peer_rx, opts.paused)
-            .context("error starting torrent")?;
+        if opts.paused {
+            let _ = managed_torrent.stop_announcer();
+        }
+        if let Err(e) = managed_torrent.start(peer_rx, opts.paused) {
+            self.db.write().torrents.remove(&id);
+            return Err(e).context("error starting torrent");
+        }
+        announcer_guard.disarm();
 
         if let Some(name) = metadata.info.name() {
             info!(?name, "added torrent");
@@ -1744,6 +1910,9 @@ impl Session {
             .torrents
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
+
+        // Always stop the announcer even when the torrent is already in `Error` or `Paused`.
+        let _ = removed.stop_announcer();
 
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
@@ -1815,13 +1984,14 @@ impl Session {
         announce: bool,
     ) -> Option<PeerStream> {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        let start_trackers = !self.disable_trackers && !t.shared().options.disable_trackers;
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.iter().cloned().collect(),
+            &t.shared().announcer,
             announce,
-            t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            start_trackers,
         )
     }
 
@@ -1829,11 +1999,11 @@ impl Session {
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
-        mut trackers: Vec<url::Url>,
+        announcer: &Arc<TorrentTrackers>,
         announce: bool,
-        force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        start_trackers: bool,
     ) -> Option<PeerStream> {
         let dht_rx = if is_private {
             None
@@ -1851,34 +2021,11 @@ impl Session {
             })
         };
 
-        if self.disable_trackers {
-            trackers.clear();
-        }
-
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
-            trackers.extend(self.trackers.iter().cloned());
-        }
-
-        let tracker_rx_stats = PeerRxTorrentInfo {
-            info_hash,
-            session: self.clone(),
+        let tracker_rx = if start_trackers {
+            Some(announcer.start())
+        } else {
+            None
         };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
-            trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
-            force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.http_client.clone(),
-            self.udp_tracker_client.clone(),
-        );
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -1909,8 +2056,7 @@ impl Session {
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
-        handle.start(peer_rx, false)?;
+        handle.start(None, false)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
@@ -2063,45 +2209,50 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
     }
 }
 
-// Ad adapter for converting stats into the format that tracker_comms accepts.
-struct PeerRxTorrentInfo {
+// Guarantees an announcer created inside `add_torrent_internal` is stopped on any
+// early return, error, `list_only`, `AlreadyManaged`, or dropped future.
+struct AnnouncerGuard<'a> {
+    session: &'a Session,
+    #[cfg(test)]
     info_hash: Id20,
-    session: Arc<Session>,
+    announcer: Option<Arc<TorrentTrackers>>,
 }
 
-impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
-    fn get(&self) -> tracker_comms::TrackerCommsStats {
-        let mt = self.session.with_torrents(|torrents| {
-            for (_, mt) in torrents {
-                if mt.info_hash() == self.info_hash {
-                    return Some(mt.clone());
-                }
-            }
-            None
-        });
-        let mt = match mt {
-            Some(mt) => mt,
-            None => {
-                trace!(info_hash=?self.info_hash, "can't find torrent in the session, using default stats");
-                return Default::default();
-            }
-        };
-        let stats = mt.stats();
+impl AnnouncerGuard<'_> {
+    fn disarm(&mut self) {
+        self.announcer = None;
+        #[cfg(test)]
+        self.session
+            .resolving_announcers
+            .lock()
+            .remove(&self.info_hash);
+    }
+}
 
-        use crate::torrent_state::stats::TorrentStatsState as TS;
-        use tracker_comms::TrackerCommsStatsState as S;
-
-        tracker_comms::TrackerCommsStats {
-            downloaded_bytes: stats.progress_bytes,
-            total_bytes: stats.total_bytes,
-            uploaded_bytes: stats.uploaded_bytes,
-            torrent_state: match stats.state {
-                TS::Initializing { .. } => S::Initializing,
-                TS::Live => S::Live,
-                TS::Paused => S::Paused,
-                TS::Error => S::None,
-            },
+impl Drop for AnnouncerGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        self.session
+            .resolving_announcers
+            .lock()
+            .remove(&self.info_hash);
+        if let Some(announcer) = self.announcer.take() {
+            let stopped = announcer.stop(None);
+            self.session.record_stopped(stopped);
         }
+    }
+}
+
+// Weakly-referenced torrent stats adapter so tracker tasks never keep a
+// `ManagedTorrent` (or its payload files) alive after deletion.
+struct TorrentStatsSlot(Arc<RwLock<Weak<ManagedTorrent>>>);
+
+impl tracker_comms::TorrentStatsProvider for TorrentStatsSlot {
+    fn get(&self) -> tracker_comms::TrackerCommsStats {
+        let Some(mt) = self.0.read().upgrade() else {
+            return tracker_comms::TrackerCommsStats::Unknown;
+        };
+        mt.tracker_stats()
     }
 }
 

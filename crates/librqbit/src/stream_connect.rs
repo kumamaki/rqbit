@@ -134,7 +134,7 @@ pub(crate) struct StreamConnector {
     proxy_config: Option<SocksProxyConfig>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
-    utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
+    utp_socket: parking_lot::RwLock<Option<Arc<librqbit_utp::UtpSocketUdp>>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
     network: Option<Arc<dyn Network>>,
@@ -159,12 +159,16 @@ impl StreamConnector {
         Ok(Self {
             proxy_config: config.socks_proxy_config,
             enable_tcp: config.enable_tcp,
-            utp_socket: config.utp_socket,
+            utp_socket: parking_lot::RwLock::new(config.utp_socket),
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
             network: config.network,
         })
+    }
+
+    pub(crate) fn clear_utp_socket(&self) {
+        self.utp_socket.write().take();
     }
 
     fn get_stat(&self, kind: ConnectionKind, is_v6: bool) -> &SingleStatAtomic {
@@ -275,7 +279,7 @@ impl StreamConnector {
         let tcp_failed_notify = tokio::sync::Notify::new();
 
         let utp_connect = async {
-            let sock = match self.utp_socket.as_ref() {
+            let sock = match self.utp_socket.read().clone() {
                 Some(sock) => sock,
                 None => return Ok(None),
             };

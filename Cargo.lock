@@ -3268,9 +3268,7 @@ name = "librqbit-tracker-comms"
 version = "9.1.0"
 dependencies = [
  "anyhow",
- "async-stream",
- "backon",
- "byteorder",
+ "bytes",
  "futures",
  "itertools 0.15.0",
  "librqbit-bencode",
@@ -3283,9 +3281,11 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_with",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "urlencoding",
 ]

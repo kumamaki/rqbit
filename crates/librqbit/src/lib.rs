@@ -106,6 +106,10 @@ pub use torrent_state::{
 };
 #[cfg(feature = "default-http-client")]
 pub use tracker_comms::ReqwestHttpClient;
+pub use tracker_comms::{
+    ReannounceResult, RedactedTrackerUrl, SetTrackersError, StoppedAnnounces, TrackerFailureReason,
+    TrackerOrigin, TrackerState, TrackerStatus, UdpTrackerError,
+};
 pub use type_aliases::FileInfos;
 
 pub use buffers::*;

@@ -199,6 +199,7 @@ pub struct TorrentStateLive {
 
     finished_notify: Notify,
     new_pieces_notify: Notify,
+    completed_notified: AtomicBool,
 
     down_speed_estimator: SpeedEstimator,
     up_speed_estimator: SpeedEstimator,
@@ -241,6 +242,7 @@ impl TorrentStateLive {
         let up_speed_estimator = SpeedEstimator::default();
 
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
+        let initially_whole_finished = paused.chunk_tracker.is_whole_torrent_finished();
         let lengths = *paused.chunk_tracker.get_lengths();
 
         // TODO: make it configurable
@@ -292,6 +294,7 @@ impl TorrentStateLive {
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
             finished_notify: Notify::new(),
+            completed_notified: AtomicBool::new(initially_whole_finished),
             down_speed_estimator,
             up_speed_estimator,
             cancellation_token,
@@ -876,7 +879,10 @@ impl TorrentStateLive {
         }
 
         let chunks = locked.get_chunks()?;
-        if chunks.is_finished() {
+        let selected_finished = chunks.is_finished();
+        let notify_tracker_completed = chunks.is_whole_torrent_finished()
+            && !self.completed_notified.swap(true, Ordering::AcqRel);
+        if selected_finished {
             if chunks.get_selected_pieces()[id.get_usize()] {
                 locked.try_flush_bitv(&self.shared, false);
                 info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
@@ -889,7 +895,15 @@ impl TorrentStateLive {
                 // There is not point being connected to peers that have all the torrent, when
                 // we don't need anything from them, and they don't need anything from us.
                 self.disconnect_all_peers_that_have_full_torrent();
+            } else {
+                drop(g);
             }
+        } else {
+            drop(g);
+        }
+
+        if notify_tracker_completed {
+            self.shared.announcer.completed();
         }
         Ok(())
     }
