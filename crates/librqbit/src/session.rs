@@ -35,6 +35,7 @@ use crate::{
     stream_connect::{
         ConnectionKind, ConnectionOptions, SocksProxyConfig, StreamConnector, StreamConnectorArgs,
     },
+    swarm_snapshot::PeerSource,
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
         TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
@@ -116,7 +117,7 @@ pub struct Session {
     peer_id: Id20,
     announce_port: Option<u16>,
     listen_addr: Option<SocketAddr>,
-    dht: Option<Dht>,
+    pub(crate) dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     http_client: Arc<dyn librqbit_core::http::HttpClient>,
     udp_tracker_client: UdpTrackerClient,
@@ -1719,8 +1720,12 @@ impl Session {
                 }
 
                 // Add back seen_peers into the peer stream, as we consumed some peers
-                // while resolving the magnet.
-                seen_peers = resolved_magnet.seen_peers.clone();
+                // while resolving the magnet, preserving their first discovery source.
+                seen_peers = resolved_magnet
+                    .seen_peers
+                    .iter()
+                    .map(|(addr, _)| *addr)
+                    .collect();
                 let peer_rx = if opts.paused || opts.list_only {
                     None
                 } else {
@@ -1730,7 +1735,13 @@ impl Session {
                     )
                     .boxed();
                     if !started_announcer_for_magnet && trackers_enabled {
-                        Some(merge_streams(base, announcer.start()).boxed())
+                        Some(
+                            merge_streams(
+                                base,
+                                announcer.start().map(|addr| (addr, PeerSource::Tracker)),
+                            )
+                            .boxed(),
+                        )
                     } else {
                         Some(base)
                     }
@@ -1833,12 +1844,12 @@ impl Session {
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
                     output_folder,
-                    ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
+                ratelimits: Limits::new(opts.ratelimits),
                 connector: self.connector.clone(),
                 session: Arc::downgrade(self),
                 magnet_name: name,
@@ -2031,6 +2042,7 @@ impl Session {
         } else {
             self.dht.as_ref().map(|dht| {
                 dht.get_peers(info_hash, if announce { self.announce_port } else { None })
+                    .map(|addr| (addr, PeerSource::Dht))
             })
         };
 
@@ -2039,11 +2051,12 @@ impl Session {
         } else {
             self.lsd.as_ref().map(|lsd| {
                 lsd.announce(info_hash, if announce { self.announce_port } else { None })
+                    .map(|addr| (addr, PeerSource::LocalDiscovery))
             })
         };
 
         let tracker_rx = if start_trackers {
-            Some(announcer.start())
+            Some(announcer.start().map(|addr| (addr, PeerSource::Tracker)))
         } else {
             None
         };
@@ -2051,7 +2064,11 @@ impl Session {
         let initial_peers_rx = if initial_peers.is_empty() {
             None
         } else {
-            Some(futures::stream::iter(initial_peers))
+            Some(futures::stream::iter(
+                initial_peers
+                    .into_iter()
+                    .map(|addr| (addr, PeerSource::Caller)),
+            ))
         };
         merge_two_optional_streams(
             merge_two_optional_streams(
@@ -2207,7 +2224,7 @@ impl Session {
 pub(crate) struct ResolveMagnetResult {
     pub metadata: TorrentMetadata,
     pub peer_rx: PeerStream,
-    pub seen_peers: Vec<SocketAddr>,
+    pub seen_peers: Vec<(SocketAddr, PeerSource)>,
 }
 
 fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {

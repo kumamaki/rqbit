@@ -1,4 +1,9 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 use dashmap::DashMap;
 use librqbit_core::lengths::ValidPieceIndex;
@@ -7,6 +12,7 @@ use parking_lot::RwLock;
 use crate::{
     Error,
     piece_picking::PieceAvailability,
+    swarm_snapshot::PeerSource,
     torrent_state::utils::{TimedExistence, atomic_inc},
     type_aliases::{BF, PeerHandle},
 };
@@ -45,12 +51,12 @@ impl PeerStates {
         self.stats.snapshot()
     }
 
-    pub fn add_if_not_seen(&self, addr: SocketAddr) -> Option<PeerHandle> {
+    pub fn add_if_not_seen(&self, addr: SocketAddr, source: PeerSource) -> Option<PeerHandle> {
         use dashmap::mapref::entry::Entry;
         match self.states.entry(addr) {
             Entry::Occupied(_) => None,
             Entry::Vacant(vac) => {
-                vac.insert(Peer::new_with_outgoing_address(addr));
+                vac.insert(Peer::new_with_outgoing_address(addr, source));
                 atomic_inc(&self.stats.queued);
                 atomic_inc(&self.session_stats.queued);
 
@@ -113,12 +119,52 @@ impl PeerStates {
         .unwrap_or(false)
     }
 
-    pub fn mark_peer_interested(&self, handle: PeerHandle, is_interested: bool) -> Option<bool> {
+    pub fn mark_peer_interested_for_tx(
+        &self,
+        handle: PeerHandle,
+        tx: &PeerTx,
+        is_interested: bool,
+    ) -> Option<bool> {
         self.with_live_mut(handle, "mark_peer_interested", |live| {
+            if !live.tx.same_channel(tx) {
+                return None;
+            }
             let prev = live.peer_interested;
             live.peer_interested = is_interested;
-            prev
+            Some(prev)
         })
+        .flatten()
+    }
+
+    pub fn mark_am_interested_for_tx(&self, handle: PeerHandle, tx: &PeerTx, is_interested: bool) {
+        self.with_live_mut(handle, "mark_am_interested", |live| {
+            if live.tx.same_channel(tx) {
+                live.am_interested = is_interested;
+            }
+        });
+    }
+
+    pub fn mark_peer_choking_for_tx(&self, handle: PeerHandle, tx: &PeerTx, is_choking: bool) {
+        self.with_live_mut(handle, "mark_peer_choking", |live| {
+            if live.tx.same_channel(tx) {
+                live.peer_choking = is_choking;
+            }
+        });
+    }
+
+    pub(crate) fn update_peer_speeds(&self, now: Instant) {
+        for entry in self.states.iter() {
+            if let PeerState::Live(live) = entry.value().get_state() {
+                if now <= live.connected_at {
+                    continue;
+                }
+                let counters = &entry.value().stats.counters;
+                let fetched = counters.fetched_bytes.load(Ordering::Relaxed);
+                let uploaded = counters.uploaded_bytes.load(Ordering::Relaxed);
+                live.down_speed.add_snapshot(fetched, None, now);
+                live.up_speed.add_snapshot(uploaded, None, now);
+            }
+        }
     }
 
     pub(crate) fn count_availability(&self, live: &mut LivePeerState, total_pieces: usize) {
@@ -141,6 +187,8 @@ impl PeerStates {
 
     fn apply_bitfield(&self, live: &mut LivePeerState, bitfield: BF, total_pieces: usize) {
         self.forget_availability(live);
+        let len = bitfield.len().min(total_pieces);
+        live.pieces_have = u32::try_from(bitfield[..len].count_ones()).unwrap_or(u32::MAX);
         live.bitfield = bitfield;
         self.count_availability(live, total_pieces);
         self.update_seeder_flag(live, total_pieces);
@@ -196,8 +244,11 @@ impl PeerStates {
                 live.bitfield = BF::from_boxed_slice(vec![0u8; bitfield_bytes].into_boxed_slice());
             }
             let was_set = live.bitfield.replace(have, true);
-            if !was_set && !live.counted_as_seed {
-                self.availability.add_piece(have);
+            if !was_set {
+                live.pieces_have += 1;
+                if !live.counted_as_seed {
+                    self.availability.add_piece(have);
+                }
             }
             self.update_seeder_flag(live, total_pieces);
             Some(RecordHaveResult::Updated {
@@ -298,7 +349,7 @@ mod tests {
     // Returns the peer handle, tx, and rx (keeping the receiving end alive).
     fn add_live_peer_with_tx(peers: &PeerStates, addr: &str) -> (PeerHandle, PeerTx, PeerRx) {
         let addr: SocketAddr = addr.parse().unwrap();
-        peers.add_if_not_seen(addr);
+        peers.add_if_not_seen(addr, PeerSource::Caller);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         peers
             .with_peer_mut(addr, "test", |peer| {
@@ -423,11 +474,19 @@ mod tests {
         let mut expected = vec![0u32; total_pieces];
         for entry in peers.states.iter() {
             if let PeerState::Live(live) = entry.value().get_state() {
+                let mut peer_count = 0u32;
                 for (p, slot) in expected.iter_mut().enumerate() {
                     if live.bitfield.get(p).as_deref() == Some(&true) {
                         *slot += 1;
+                        peer_count += 1;
                     }
                 }
+                assert_eq!(
+                    live.pieces_have,
+                    peer_count,
+                    "pieces_have mismatch for peer {} after step: {step}",
+                    entry.key()
+                );
             }
         }
         for (p, &exp) in expected.iter().enumerate() {
@@ -579,5 +638,68 @@ mod tests {
         let avail = PieceAvailability::new(4);
         let bf = bf_from_pieces(1, &[1], false);
         avail.remove_pieces(&bf);
+    }
+
+    #[test]
+    fn first_peer_source_wins_and_new_connection_resets_speed() {
+        let peers = make_peer_states();
+        let addr: SocketAddr = "127.0.0.1:2099".parse().unwrap();
+        assert_eq!(
+            peers.add_if_not_seen(addr, PeerSource::LocalDiscovery),
+            Some(addr)
+        );
+        // Later discovery from another source must not overwrite the first source.
+        assert_eq!(peers.add_if_not_seen(addr, PeerSource::PeerExchange), None);
+        assert_eq!(
+            peers.with_peer(addr, |p| p.source),
+            Some(PeerSource::LocalDiscovery)
+        );
+
+        let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "test", |p| {
+                p.incoming_connection(Id20::default(), tx1, &peers, ConnectionKind::Tcp)
+            })
+            .unwrap()
+            .unwrap();
+        // Simulate 1 MiB fetched on connection 1 and advance estimator at 1s cadence.
+        peers.with_peer(addr, |p| {
+            p.stats
+                .counters
+                .fetched_bytes
+                .store(1_048_576, Ordering::Relaxed);
+        });
+        let base = Instant::now();
+        peers.update_peer_speeds(base + std::time::Duration::from_secs(1));
+        let speed1 = peers.with_live(addr, |l| l.down_speed.bps()).unwrap();
+        assert!(speed1 > 0, "connection 1 should report positive speed");
+
+        // After 5 idle 1-second samples (the ~5s window), speed decays to 0.
+        for s in 2..=6u64 {
+            peers.update_peer_speeds(base + std::time::Duration::from_secs(s));
+        }
+        assert_eq!(
+            peers.with_live(addr, |l| l.down_speed.bps()),
+            Some(0),
+            "idle peer speed must decay to 0 after the 5-second window"
+        );
+
+        // Disconnect and reconnect on the same address: source stays LocalDiscovery, speed resets to 0.
+        peers.mark_peer_not_needed(addr).unwrap();
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "test", |p| {
+                p.incoming_connection(Id20::default(), tx2, &peers, ConnectionKind::Tcp)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            peers.with_peer(addr, |p| p.source),
+            Some(PeerSource::LocalDiscovery)
+        );
+        assert_eq!(peers.with_live(addr, |l| l.down_speed.bps()), Some(0));
+        // Next tick with no new bytes on connection 2 stays at 0 (does not inherit old 1 MiB).
+        peers.update_peer_speeds(base + std::time::Duration::from_secs(7));
+        assert_eq!(peers.with_live(addr, |l| l.down_speed.bps()), Some(0));
     }
 }

@@ -1,10 +1,13 @@
-use arc_swap::ArcSwapOption;
-use governor::DefaultDirectRateLimiter as RateLimiter;
-use governor::Quota;
-use serde::Deserialize;
-use serde::Serialize;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::Instant;
+
+const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 #[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitsConfig {
@@ -12,44 +15,163 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
+struct LimitState {
+    bps: Option<NonZeroU32>,
+    // Available tokens in nano-bytes (1 byte = NANOS_PER_SEC nano-bytes).
+    tokens_nano_bytes: u128,
+    last_refill: Instant,
+    // Number of waiters currently sleeping for this limiter.
+    active_waiters: usize,
+    // Last instant at which a waiter spent time sleeping on this limiter.
+    last_throttled: Option<Instant>,
+}
+
+impl LimitState {
+    fn new(bps: Option<NonZeroU32>, now: Instant) -> Self {
+        let tokens_nano_bytes = bps.map_or(0, |b| u128::from(b.get()) * NANOS_PER_SEC);
+        Self {
+            bps,
+            tokens_nano_bytes,
+            last_refill: now,
+            active_waiters: 0,
+            last_throttled: None,
+        }
+    }
+
+    fn refill(&mut self, now: Instant, min_cap_nano_bytes: u128) {
+        let Some(bps) = self.bps else {
+            return;
+        };
+        let elapsed_nanos = now.saturating_duration_since(self.last_refill).as_nanos();
+        if elapsed_nanos > 0 {
+            let cap = (u128::from(bps.get()) * NANOS_PER_SEC).max(min_cap_nano_bytes);
+            let added = elapsed_nanos.saturating_mul(u128::from(bps.get()));
+            self.tokens_nano_bytes = self.tokens_nano_bytes.saturating_add(added).min(cap);
+            self.last_refill = now;
+        }
+    }
+}
+
+/// Decrements `active_waiters` and stamps `last_throttled` even if the waiting
+/// future is cancelled mid-sleep.
+struct WaitGuard<'a> {
+    state: &'a Mutex<LimitState>,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.state.lock();
+        s.active_waiters -= 1;
+        s.last_throttled = Some(Instant::now());
+    }
+}
+
 struct Limit {
-    limiter: ArcSwapOption<RateLimiter>,
-    current_bps: std::sync::atomic::AtomicU32,
+    current_bps: AtomicU32,
+    gate: AsyncMutex<()>,
+    state: Mutex<LimitState>,
+    changed: Notify,
 }
 
 impl Limit {
-    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
-        let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
-    }
-
     fn new(bps: Option<NonZeroU32>) -> Self {
-        use std::sync::atomic::AtomicU32;
         Self {
-            limiter: ArcSwapOption::new(Self::new_inner(bps)),
-            current_bps: AtomicU32::new(bps.map(|v| v.get()).unwrap_or(0)),
+            current_bps: AtomicU32::new(bps.map_or(0, NonZeroU32::get)),
+            gate: AsyncMutex::new(()),
+            state: Mutex::new(LimitState::new(bps, Instant::now())),
+            changed: Notify::new(),
         }
     }
 
-    async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
-        let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            rl.until_n_ready(size).await?;
+    async fn acquire(&self, size: NonZeroU32) {
+        if self.current_bps.load(Ordering::Acquire) == 0 {
+            return;
         }
-        Ok(())
+
+        let _gate = self.gate.lock().await;
+        let needed_nano_bytes = u128::from(size.get()) * NANOS_PER_SEC;
+        let mut waited = false;
+
+        loop {
+            let (wait_dur, changed_notified) = {
+                let mut s = self.state.lock();
+                let Some(bps) = s.bps else {
+                    return;
+                };
+                let now = Instant::now();
+                // Idle time before a request arrives never accumulates beyond the 1-second
+                // burst; only time actually spent waiting here may accumulate up to `size`
+                // for sub-block caps (`bps < size`).
+                s.refill(now, if waited { needed_nano_bytes } else { 0 });
+
+                if s.tokens_nano_bytes >= needed_nano_bytes {
+                    s.tokens_nano_bytes -= needed_nano_bytes;
+                    return;
+                }
+
+                // Deficit may exceed the 1-second burst when `bps < size` (e.g. 1 B/s
+                // for a 16 KiB block). Wait the exact deficit instead of failing;
+                // any timer overshoot stays credited on the next refill.
+                let deficit = needed_nano_bytes - s.tokens_nano_bytes;
+                let wait_nanos = deficit.div_ceil(u128::from(bps.get()));
+                let wait_dur = Duration::from_nanos(u64::try_from(wait_nanos).unwrap_or(u64::MAX));
+
+                s.active_waiters += 1;
+                s.last_throttled = Some(now);
+                (wait_dur, self.changed.notified())
+            };
+
+            let guard = WaitGuard { state: &self.state };
+            tokio::select! {
+                () = tokio::time::sleep(wait_dur) => {}
+                () = changed_notified => {}
+            }
+            drop(guard);
+            waited = true;
+        }
     }
 
     fn set(&self, limit: Option<NonZeroU32>) {
-        use std::sync::atomic::Ordering;
-        let new = Self::new_inner(limit);
-        self.limiter.swap(new);
+        let mut s = self.state.lock();
+        if s.bps == limit {
+            return;
+        }
+        let now = Instant::now();
+        s.refill(now, 0);
+        s.bps = limit;
+        match limit {
+            Some(new_bps) => {
+                // Carry existing tokens over, capped at the new 1-second burst,
+                // so dragging a limit control does not grant a fresh burst per step.
+                let new_burst = u128::from(new_bps.get()) * NANOS_PER_SEC;
+                s.tokens_nano_bytes = s.tokens_nano_bytes.min(new_burst);
+            }
+            None => {
+                s.tokens_nano_bytes = 0;
+                s.last_throttled = None;
+            }
+        }
+        s.last_refill = now;
         self.current_bps
-            .store(limit.map(|v| v.get()).unwrap_or(0), Ordering::Relaxed);
+            .store(limit.map_or(0, NonZeroU32::get), Ordering::Release);
+        drop(s);
+        self.changed.notify_waiters();
     }
 
     fn get(&self) -> Option<NonZeroU32> {
-        use std::sync::atomic::Ordering;
-        NonZeroU32::new(self.current_bps.load(Ordering::Relaxed))
+        NonZeroU32::new(self.current_bps.load(Ordering::Acquire))
+    }
+
+    fn is_limited(&self, window: Duration) -> bool {
+        let s = self.state.lock();
+        if s.bps.is_none() {
+            return false;
+        }
+        if s.active_waiters > 0 {
+            return true;
+        }
+        s.last_throttled
+            .is_some_and(|t| Instant::now().saturating_duration_since(t) <= window)
     }
 }
 
@@ -66,12 +188,12 @@ impl Limits {
         }
     }
 
-    pub async fn prepare_for_upload(&self, len: NonZeroU32) -> crate::Result<()> {
-        self.up.acquire(len).await
+    pub async fn prepare_for_upload(&self, len: NonZeroU32) {
+        self.up.acquire(len).await;
     }
 
-    pub async fn prepare_for_download(&self, len: NonZeroU32) -> crate::Result<()> {
-        self.down.acquire(len).await
+    pub async fn prepare_for_download(&self, len: NonZeroU32) {
+        self.down.acquire(len).await;
     }
 
     pub fn set_upload_bps(&self, bps: Option<NonZeroU32>) {
@@ -95,5 +217,179 @@ impl Limits {
             upload_bps: self.get_upload_bps(),
             download_bps: self.get_download_bps(),
         }
+    }
+
+    pub(crate) fn is_download_limited(&self, window: Duration) -> bool {
+        self.down.is_limited(window)
+    }
+
+    pub(crate) fn is_upload_limited(&self, window: Duration) -> bool {
+        self.up.is_limited(window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    const BLOCK: u32 = 16_384;
+    const WINDOW: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn live_limit_change_unblocks_waiting_transfers_immediately() {
+        let limits = Arc::new(Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(1),
+            upload_bps: NonZeroU32::new(1),
+        }));
+
+        // Start a 16 KiB transfer at 1 B/s (would wait 16,383 seconds).
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let limits_task = Arc::clone(&limits);
+        let task = tokio::spawn(async move {
+            limits_task
+                .prepare_for_download(NonZeroU32::new(BLOCK).unwrap())
+                .await;
+            let _ = done_tx.send(Instant::now());
+        });
+
+        // Advance 10s: waiter is actively sleeping and reported as limited.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(done_rx.try_recv().is_err());
+        assert!(limits.is_download_limited(WINDOW));
+        assert!(!limits.is_upload_limited(WINDOW));
+
+        // Switch to unlimited: waiter wakes immediately without waiting hours.
+        let switched_at = Instant::now();
+        limits.set_download_bps(None);
+        assert!(!limits.is_download_limited(WINDOW));
+
+        let completed_at = tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("waiter must wake immediately when limit becomes unlimited")
+            .unwrap();
+        assert_eq!(completed_at, switched_at);
+        task.await.unwrap();
+
+        // Raising from 1 B/s to 16 KiB/s wakes the waiter to pace under the new cap
+        // (carrying over existing tokens rather than granting a fresh burst).
+        let (up_tx, mut up_rx) = oneshot::channel();
+        let limits_up = Arc::clone(&limits);
+        let up_task = tokio::spawn(async move {
+            limits_up
+                .prepare_for_upload(NonZeroU32::new(BLOCK).unwrap())
+                .await;
+            let _ = up_tx.send(Instant::now());
+        });
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(up_rx.try_recv().is_err());
+        assert!(limits.is_upload_limited(WINDOW));
+
+        let raised_at = Instant::now();
+        limits.set_upload_bps(NonZeroU32::new(BLOCK));
+        let up_completed_at = tokio::time::timeout(Duration::from_secs(2), up_rx)
+            .await
+            .expect("waiter must complete promptly under the raised 16 KiB/s cap")
+            .unwrap();
+        let waited_after_raise = up_completed_at.saturating_duration_since(raised_at);
+        assert!(
+            waited_after_raise <= Duration::from_secs(1),
+            "expected ~1s wait under raised cap, waited {waited_after_raise:?}"
+        );
+        up_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sub_block_low_limits_pace_slowly_instead_of_failing() {
+        // 4 KiB/s with 16 KiB blocks: block 1 waits 3s (1s initial burst = 4 KiB),
+        // block 2 waits 4s, block 3 waits 4s.
+        let limits = Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(4_096),
+            upload_bps: NonZeroU32::new(1),
+        });
+        let start = Instant::now();
+        let block = NonZeroU32::new(BLOCK).unwrap();
+
+        limits.prepare_for_download(block).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert!(limits.is_download_limited(WINDOW));
+
+        limits.prepare_for_download(block).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(7));
+
+        limits.prepare_for_download(block).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(11));
+
+        // 1 B/s upload (Pulli's "seeding off" cap) succeeds after 16,383s rather than erroring.
+        let up_start = Instant::now();
+        limits.prepare_for_upload(block).await;
+        assert_eq!(up_start.elapsed(), Duration::from_secs(16_383));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_cap_steady_state_throughput_tracks_limit_accurately() {
+        // 50 MB/s cap requires ~0.33ms per 16 KiB block (sub-millisecond). Overshoot from
+        // millisecond timer granularity must carry forward as credit so throughput tracks 50 MB/s.
+        let cap_bps = 50_000_000u32;
+        let limits = Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(cap_bps),
+            upload_bps: None,
+        });
+        let block = NonZeroU32::new(BLOCK).unwrap();
+
+        // Drain the initial 1-second burst.
+        let warmup_end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < warmup_end {
+            limits.prepare_for_download(block).await;
+        }
+
+        // Measure steady-state throughput over 4 virtual seconds.
+        let measure_start = Instant::now();
+        let measure_end = measure_start + Duration::from_secs(4);
+        let mut bytes = 0u64;
+        while Instant::now() < measure_end {
+            limits.prepare_for_download(block).await;
+            bytes += u64::from(BLOCK);
+        }
+        let elapsed = measure_start.elapsed().as_secs_f64();
+        let achieved_bps = bytes as f64 / elapsed;
+        let target = f64::from(cap_bps);
+        let ratio = achieved_bps / target;
+        assert!(
+            (0.97..=1.03).contains(&ratio),
+            "expected throughput within ±3% of {cap_bps} B/s, got {achieved_bps:.0} B/s (ratio {ratio:.4})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_limited_tracks_actual_waiting_and_decays_after_window() {
+        let limits = Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(BLOCK * 2),
+            upload_bps: None,
+        });
+        let block = NonZeroU32::new(BLOCK).unwrap();
+
+        // Consuming up to the cap without sleeping must NOT report limited.
+        limits.prepare_for_download(block).await;
+        limits.prepare_for_download(block).await;
+        assert!(!limits.is_download_limited(WINDOW));
+
+        // Waiting half a second then taking one block stays within refilled tokens -> still not limited.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        limits.prepare_for_download(block).await;
+        assert!(!limits.is_download_limited(WINDOW));
+
+        // Exceeding the cap forces a 500ms sleep -> limited is true during & right after.
+        let before = Instant::now();
+        limits.prepare_for_download(block).await;
+        assert_eq!(before.elapsed(), Duration::from_millis(500));
+        assert!(limits.is_download_limited(WINDOW));
+
+        // After more than 1s with no waiting, limited returns to false.
+        tokio::time::advance(Duration::from_millis(1_001)).await;
+        assert!(!limits.is_download_limited(WINDOW));
     }
 }

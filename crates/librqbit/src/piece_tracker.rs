@@ -68,6 +68,13 @@ where
     pub can_steal: S,
 }
 
+/// Result of [`PieceTracker::set_piece_priorities`].
+pub(crate) struct PriorityUpdate {
+    pub hns: HaveNeededSelected,
+    pub released: Vec<(ValidPieceIndex, PeerHandle)>,
+    pub discarded_bytes: u64,
+}
+
 /// Coordinates piece download state.
 ///
 /// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
@@ -220,15 +227,17 @@ impl PieceTracker {
         self.chunks.mark_piece_downloaded(piece);
     }
 
-    pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
-        self.chunks.mark_piece_broken_if_not_have(piece);
+    /// Mark piece as failed after hash verification failure - requeues the piece
+    /// and returns the number of previously received payload bytes discarded.
+    pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) -> u64 {
+        self.chunks.mark_piece_broken_if_not_have(piece)
     }
 
     /// Release all pieces owned by a peer (on peer death or disconnect).
     ///
     /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
-    /// Returns the number of pieces released.
-    pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
+    /// Returns `(released_piece_count, discarded_chunk_bytes)`.
+    pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> (usize, u64) {
         let pieces_to_release: Vec<_> = self
             .inflight
             .iter()
@@ -237,15 +246,20 @@ impl PieceTracker {
             .collect();
 
         let count = pieces_to_release.len();
+        let mut discarded_bytes = 0u64;
         for piece in pieces_to_release {
             self.inflight.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            discarded_bytes += self.chunks.mark_piece_broken_if_not_have(piece);
         }
-        count
+        (count, discarded_bytes)
     }
 
     pub fn get_inflight(&self, piece: ValidPieceIndex) -> Option<&InflightPiece> {
         self.inflight.get(&piece)
+    }
+
+    pub(crate) fn inflight_piece_indices(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
+        self.inflight.keys().copied()
     }
 
     #[allow(dead_code)]
@@ -268,32 +282,38 @@ impl PieceTracker {
     /// Replaces effective per-piece priorities and releases any in-flight pieces
     /// whose effective priority dropped to `Skip` unless needed by an open stream.
     ///
-    /// Returns `(new_hns, released_pieces_and_peers)` so the caller can cancel
-    /// chunk requests on those peers after dropping the torrent state lock.
-    pub fn set_piece_priorities(
+    /// Returns the new [`HaveNeededSelected`], the released `(piece, peer)` pairs so the
+    /// caller can cancel chunk requests after dropping the torrent state lock, and the
+    /// number of previously received chunk bytes discarded from those pieces.
+    pub(crate) fn set_piece_priorities(
         &mut self,
         piece_priorities: Box<[FilePriority]>,
         is_streamed: impl Fn(ValidPieceIndex) -> bool,
-    ) -> anyhow::Result<(HaveNeededSelected, Vec<(ValidPieceIndex, PeerHandle)>)> {
+    ) -> anyhow::Result<PriorityUpdate> {
         let inflight = &self.inflight;
         let hns = self
             .chunks
             .set_piece_priorities(piece_priorities, |p| inflight.contains_key(&p))?;
 
         let selected = self.chunks.get_selected_pieces();
-        let to_release: Vec<(ValidPieceIndex, PeerHandle)> = self
+        let released: Vec<(ValidPieceIndex, PeerHandle)> = self
             .inflight
             .iter()
             .filter(|(p, _)| !selected[p.get_usize()] && !is_streamed(**p))
             .map(|(p, info)| (*p, info.peer))
             .collect();
 
-        for &(piece, _) in &to_release {
+        let mut discarded_bytes = 0u64;
+        for &(piece, _) in &released {
             self.inflight.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            discarded_bytes += self.chunks.mark_piece_broken_if_not_have(piece);
         }
 
-        Ok((hns, to_release))
+        Ok(PriorityUpdate {
+            hns,
+            released,
+            discarded_bytes,
+        })
     }
 
     pub fn update_file_have_on_piece_completed(
@@ -551,8 +571,9 @@ mod tests {
         };
 
         assert_eq!(tracker.inflight_count(), 3);
-        let released = tracker.release_pieces_owned_by(peer_a);
+        let (released, discarded) = tracker.release_pieces_owned_by(peer_a);
         assert_eq!(released, 2);
+        assert_eq!(discarded, 0);
         assert_eq!(tracker.inflight_count(), 1);
         assert!(tracker.is_inflight(piece_b));
         assert!(!tracker.is_inflight(piece_a1));
@@ -770,10 +791,11 @@ mod tests {
         };
 
         // Drop all pieces to Skip, with p3 needed by an open stream.
-        let (_, released) = tracker
+        let update = tracker
             .set_piece_priorities(vec![FilePriority::Skip; 4].into_boxed_slice(), |p| p == p3)
             .unwrap();
-        assert_eq!(released, vec![(p0, peer_a)]);
+        assert_eq!(update.released, vec![(p0, peer_a)]);
+        assert_eq!(update.discarded_bytes, 0);
         assert!(!tracker.is_inflight(p0));
         assert!(tracker.is_inflight(p3));
         assert!(!tracker.chunks().queued_pieces()[p0.get_usize()]);

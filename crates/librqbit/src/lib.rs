@@ -74,6 +74,7 @@ pub mod spawn_utils;
 
 pub mod storage;
 mod stream_connect;
+mod swarm_snapshot;
 mod torrent_state;
 #[cfg(feature = "tracing-subscriber-utils")]
 pub mod tracing_subscriber_config_utils;
@@ -101,7 +102,8 @@ pub use session::{
     CustomNetworkOptions, DhtSessionConfig, ListOnlyResponse, OutboundIpFilterConfigError,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
-pub use stream_connect::ConnectionOptions;
+pub use stream_connect::{ConnectionKind, ConnectionOptions};
+pub use swarm_snapshot::{PeerSnapshot, PeerSource, PieceSnapshot, RateLimitSource, SwarmSnapshot};
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
     TorrentStatsState,

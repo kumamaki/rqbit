@@ -13,7 +13,7 @@ use crate::{
     vectored_traits::AsyncReadVectoredIntoCompat,
 };
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum ConnectionKind {
     #[serde(rename = "tcp")]
     Tcp,

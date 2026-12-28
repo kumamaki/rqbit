@@ -266,6 +266,14 @@ impl PieceAvailability {
             .unwrap_or_default()
     }
 
+    /// Fill `slot.copies` for each piece in `pieces` without holding any locks.
+    pub(crate) fn fill_copies(&self, pieces: &mut [crate::swarm_snapshot::PieceSnapshot]) {
+        let seeds = self.seeds.load(Ordering::Relaxed);
+        for (slot, count) in pieces.iter_mut().zip(self.counts.iter()) {
+            slot.copies = count.load(Ordering::Relaxed).saturating_add(seeds);
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     pub fn get(&self, piece: usize) -> u32 {

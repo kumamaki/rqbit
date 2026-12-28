@@ -1,4 +1,4 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
@@ -8,7 +8,7 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     peer_connection::PeerConnectionOptions, peer_info_reader, spawn_utils::BlockingSpawner,
-    stream_connect::StreamConnector,
+    stream_connect::StreamConnector, swarm_snapshot::PeerSource,
 };
 use librqbit_core::hash_id::Id20;
 
@@ -19,24 +19,26 @@ pub enum ReadMetainfoResult<Rx> {
         info: TorrentMetaV1Info<ByteBufOwned>,
         info_bytes: ByteBufOwned,
         rx: Rx,
-        seen: HashSet<SocketAddr>,
+        seen: HashMap<SocketAddr, PeerSource>,
     },
     ChannelClosed {
         #[allow(dead_code)]
-        seen: HashSet<SocketAddr>,
+        seen: HashMap<SocketAddr, PeerSource>,
     },
 }
 
-pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
+pub async fn read_metainfo_from_peer_receiver<
+    A: Stream<Item = (SocketAddr, PeerSource)> + Unpin,
+>(
     peer_id: Id20,
     info_hash: Id20,
-    initial_addrs: Vec<SocketAddr>,
+    initial_addrs: Vec<(SocketAddr, PeerSource)>,
     addrs_stream: A,
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> ReadMetainfoResult<A> {
-    let mut seen = HashSet::<SocketAddr>::new();
+    let mut seen = HashMap::<SocketAddr, PeerSource>::new();
     let mut addrs = addrs_stream;
 
     let semaphore = tokio::sync::Semaphore::new(128);
@@ -68,9 +70,11 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
 
     let mut unordered = FuturesUnordered::new();
 
-    for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
+    for (a, source) in initial_addrs {
+        if let std::collections::hash_map::Entry::Vacant(vac) = seen.entry(a) {
+            vac.insert(source);
+            unordered.push(read_info_guarded(a));
+        }
     }
 
     let mut addrs_completed = false;
@@ -93,8 +97,9 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
 
             next_addr = addrs.next(), if !addrs_completed => {
                 match next_addr {
-                    Some(addr) => {
-                        if seen.insert(addr) {
+                    Some((addr, source)) => {
+                        if let std::collections::hash_map::Entry::Vacant(vac) = seen.entry(addr) {
+                            vac.insert(source);
                             unordered.push(read_info_guarded(addr));
                         }
                         continue;
@@ -136,7 +141,7 @@ mod tests {
         let info_hash = Id20::from_str("cab507494d02ebb1178b38f2e9d7be299c86b862").unwrap();
         let dht = DhtBuilder::new().await.unwrap();
 
-        let peer_rx = dht.get_peers(info_hash, None);
+        let peer_rx = dht.get_peers(info_hash, None).map(|a| (a, PeerSource::Dht));
         let peer_id = generate_peer_id(b"-xx1234-");
         match read_metainfo_from_peer_receiver(
             peer_id,

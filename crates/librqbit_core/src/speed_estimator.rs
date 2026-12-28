@@ -6,13 +6,14 @@ use std::{
 
 use parking_lot::Mutex;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct ProgressSnapshot {
     progress_bytes: u64,
     instant: Instant,
 }
 
 /// Estimates download/upload speed in a sliding time window.
+#[derive(Debug)]
 pub struct SpeedEstimator {
     latest_per_second_snapshots: Mutex<VecDeque<ProgressSnapshot>>,
     bytes_per_second: AtomicU64,

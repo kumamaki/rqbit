@@ -3,9 +3,11 @@ pub mod stats;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::Instant;
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
+use librqbit_core::speed_estimator::SpeedEstimator;
 use peer_binary_protocol::{Message, Request};
 
 use tokio::sync::{
@@ -16,6 +18,7 @@ use tracing::debug;
 
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
+use crate::swarm_snapshot::PeerSource;
 use crate::type_aliases::BF;
 
 use super::PeerStates;
@@ -27,6 +30,7 @@ pub(crate) type PeerTx = UnboundedSender<WriterRequest>;
 #[derive(Debug)]
 pub(crate) struct Peer {
     pub addr: SocketAddr,
+    pub source: PeerSource,
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
@@ -40,21 +44,30 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
+        let state = PeerState::Live(Box::new(LivePeerState::new(
+            peer_id,
+            tx,
+            true,
+            connection_kind,
+            0,
+            0,
+        )));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
         Self {
             addr,
+            source: PeerSource::Incoming,
             state,
             stats: Default::default(),
             outgoing_address: None,
         }
     }
 
-    pub fn new_with_outgoing_address(addr: SocketAddr) -> Self {
+    pub fn new_with_outgoing_address(addr: SocketAddr, source: PeerSource) -> Self {
         Self {
             addr,
+            source,
             outgoing_address: Some(addr),
             stats: Default::default(),
             state: Default::default(),
@@ -93,7 +106,7 @@ pub(crate) enum PeerState {
     // Will be tried to be connected as soon as possible.
     Queued,
     Connecting(PeerTx),
-    Live(LivePeerState),
+    Live(Box<LivePeerState>),
     // There was an error, and it's waiting for exponential backoff.
     Dead,
     // We don't need to do anything with the peer any longer.
@@ -121,7 +134,7 @@ impl PeerState {
 
     pub fn take_live_no_counters(self) -> Option<LivePeerState> {
         match self {
-            PeerState::Live(l) => Some(l),
+            PeerState::Live(l) => Some(*l),
             _ => None,
         }
     }
@@ -222,8 +235,17 @@ impl Peer {
         }
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
+                let fetched = self.stats.counters.fetched_bytes.load(Ordering::Relaxed);
+                let uploaded = self.stats.counters.uploaded_bytes.load(Ordering::Relaxed);
                 self.set_state(
-                    PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
+                    PeerState::Live(Box::new(LivePeerState::new(
+                        peer_id,
+                        tx,
+                        true,
+                        connection_kind,
+                        fetched,
+                        uploaded,
+                    ))),
                     counters,
                 );
             }
@@ -246,8 +268,12 @@ impl Peer {
                 PeerState::Connecting(tx) => tx,
                 _ => unreachable!(),
             };
+            let fetched = self.stats.counters.fetched_bytes.load(Ordering::Relaxed);
+            let uploaded = self.stats.counters.uploaded_bytes.load(Ordering::Relaxed);
             self.set_state(
-                PeerState::Live(LivePeerState::new(peer_id, tx, false, conn_kind)),
+                PeerState::Live(Box::new(LivePeerState::new(
+                    peer_id, tx, false, conn_kind, fetched, uploaded,
+                ))),
                 counters,
             );
             self.get_live_mut()
@@ -268,10 +294,15 @@ pub(crate) struct LivePeerState {
 
     pub client_name: Option<String>,
 
+    pub peer_choking: bool,
+    pub am_interested: bool,
     pub peer_interested: bool,
 
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
+
+    // Cached count of valid pieces (0..total_pieces) set in `bitfield`.
+    pub pieces_have: u32,
 
     // Whether the bitfield above covers the whole torrent, i.e. the peer is a seeder.
     // Cached so that the aggregate seeder counter can be maintained on transitions
@@ -284,6 +315,10 @@ pub(crate) struct LivePeerState {
     // reached full-torrent status via incremental Have messages so disconnect
     // undoes the exact per-piece increments that were applied.
     pub counted_as_seed: bool,
+
+    pub down_speed: SpeedEstimator,
+    pub up_speed: SpeedEstimator,
+    pub connected_at: Instant,
 
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
@@ -307,14 +342,27 @@ impl LivePeerState {
         tx: PeerTx,
         initial_interested: bool,
         connection_kind: ConnectionKind,
+        initial_fetched_bytes: u64,
+        initial_uploaded_bytes: u64,
     ) -> Self {
+        let connected_at = Instant::now();
+        let down_speed = SpeedEstimator::default();
+        down_speed.add_snapshot(initial_fetched_bytes, None, connected_at);
+        let up_speed = SpeedEstimator::default();
+        up_speed.add_snapshot(initial_uploaded_bytes, None, connected_at);
         LivePeerState {
             peer_id,
             client_name: None,
+            peer_choking: true,
+            am_interested: false,
             peer_interested: initial_interested,
             bitfield: BF::default(),
+            pieces_have: 0,
             seeder: false,
             counted_as_seed: false,
+            down_speed,
+            up_speed,
+            connected_at,
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),

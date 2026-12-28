@@ -40,12 +40,13 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
-use crate::limits::LimitsConfig;
+use crate::limits::Limits;
 use crate::piece_picking::{FilePriority, FilePrioritySet, PieceOrder};
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
 use crate::stream_connect::StreamConnector;
+use crate::swarm_snapshot::SwarmSnapshot;
 use crate::torrent_state::stats::LiveStats;
 use crate::type_aliases::FileInfos;
 use crate::type_aliases::PeerStream;
@@ -117,7 +118,6 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_max_request_window: Option<usize>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
-    pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
     #[cfg(feature = "disable-upload")]
@@ -190,6 +190,7 @@ pub struct ManagedTorrentShared {
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
+    pub(crate) ratelimits: Limits,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -256,6 +257,17 @@ impl ManagedTorrent {
     /// Snapshot of every configured tracker's state, counts, and next announce time.
     pub fn trackers(&self) -> Vec<tracker_comms::TrackerStatus> {
         self.shared.announcer.statuses()
+    }
+
+    /// Per-torrent bandwidth rate limiter. Changes take effect live without restarting.
+    pub fn ratelimits(&self) -> &Limits {
+        &self.shared.ratelimits
+    }
+
+    /// Owned snapshot of live swarm state (pieces, connected peers, wasted bytes,
+    /// rate-limit throttling, and DHT routing table size). Returns `None` when not live.
+    pub fn swarm_snapshot(&self) -> Option<SwarmSnapshot> {
+        self.live()?.swarm_snapshot()
     }
 
     /// Requests an immediate announce for eligible trackers, respecting `min_interval`.
@@ -848,13 +860,13 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
 
                 loop {
                     match timeout(Duration::from_secs(5), peer_rx.next()).await {
-                        Ok(Some(peer)) => {
-                            trace!(?peer, "received peer");
+                        Ok(Some((peer, source))) => {
+                            trace!(?peer, ?source, "received peer");
                             let live = match live.upgrade() {
                                 Some(live) => live,
                                 None => return Ok(()),
                             };
-                            live.add_peer_if_not_seen(peer)?;
+                            live.add_peer_if_not_seen(peer, source)?;
                         }
                         Ok(None) => {
                             debug!("peer_rx closed, closing peer adder");

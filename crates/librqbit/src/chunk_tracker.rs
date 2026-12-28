@@ -142,6 +142,7 @@ fn selected_from_priorities(lengths: &Lengths, piece_priorities: &[FilePriority]
 #[derive(Debug)]
 pub enum ChunkMarkingResult {
     PreviouslyCompleted,
+    Duplicate,
     NotCompleted,
     Completed,
 }
@@ -246,7 +247,10 @@ impl ChunkTracker {
         self.have.as_slice()[id.get() as usize]
     }
 
-    pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
+    /// Marks a piece broken/requeued (if selected and not already verified) and clears
+    /// its received chunk bits, returning the number of previously received payload bytes
+    /// discarded by clearing those bits.
+    pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) -> u64 {
         if self
             .have
             .as_slice()
@@ -254,15 +258,22 @@ impl ChunkTracker {
             .map(|r| *r)
             .unwrap_or_default()
         {
-            return;
+            return 0;
         }
         debug!("marking piece={} as broken", index);
         let id = index.get() as usize;
         let selected = self.selected.get(id).is_some_and(|b| *b);
         self.queue_pieces.set(id, selected);
+        let mut discarded_bytes = 0u64;
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
+            for chunk in self.lengths.iter_chunk_infos(index) {
+                if s[chunk.chunk_index as usize] {
+                    discarded_bytes += u64::from(chunk.size);
+                }
+            }
             s.fill(false);
         }
+        discarded_bytes
     }
 
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
@@ -309,7 +320,10 @@ impl ChunkTracker {
         if chunk_range.all() {
             return Some(ChunkMarkingResult::PreviouslyCompleted);
         }
-        chunk_range.set(chunk_info.chunk_index as usize, true);
+        let already_had = chunk_range.replace(chunk_info.chunk_index as usize, true);
+        if already_had {
+            return Some(ChunkMarkingResult::Duplicate);
+        }
         trace!(
             "piece={}, chunk_info={:?}, bits={:?}",
             piece.index, chunk_info, chunk_range,
