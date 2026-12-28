@@ -2543,4 +2543,298 @@ mod tests {
         );
         token.cancel();
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dual_stack_udp_silent_family_does_not_stall_and_cleans_up_transactions() {
+        use crate::protocol::{DUAL_STACK_SIBLING_GRACE, REQUEST_TIMEOUT};
+
+        type UdpDatagram = (Vec<u8>, SocketAddr);
+        type CapturedDatagram = Arc<Mutex<Option<UdpDatagram>>>;
+
+        struct SelectiveUdpNetwork {
+            resolved_addrs: Vec<SocketAddr>,
+            reply_v4: bool,
+            reply_v6: bool,
+            peer_v4: SocketAddrV4,
+            events_tx: mpsc::UnboundedSender<(SocketAddr, u32)>,
+            late_v6_reply_tx: Mutex<Option<mpsc::UnboundedSender<UdpDatagram>>>,
+            captured_v6_connect: CapturedDatagram,
+        }
+
+        impl fmt::Debug for SelectiveUdpNetwork {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("SelectiveUdpNetwork").finish()
+            }
+        }
+
+        struct SelectiveUdpSocket {
+            incoming_tx: mpsc::UnboundedSender<UdpDatagram>,
+            incoming_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<UdpDatagram>>,
+            reply_v4: bool,
+            reply_v6: bool,
+            peer_v4: SocketAddrV4,
+            events_tx: mpsc::UnboundedSender<(SocketAddr, u32)>,
+            captured_v6_connect: CapturedDatagram,
+        }
+
+        impl CoreUdpSocket for SelectiveUdpSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            }
+
+            fn send_to<'a>(
+                &'a self,
+                buf: &'a [u8],
+                target: SocketAddr,
+            ) -> BoxFuture<'a, Result<usize, UdpError>> {
+                Box::pin(async move {
+                    if buf.len() < 16 {
+                        return Ok(buf.len());
+                    }
+                    let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                    let tid = &buf[12..16];
+                    let should_reply = match target {
+                        SocketAddr::V4(_) => self.reply_v4,
+                        SocketAddr::V6(_) => self.reply_v6,
+                    };
+                    if !should_reply {
+                        if target.is_ipv6() && action == 0 {
+                            let mut late = Vec::with_capacity(16);
+                            late.extend_from_slice(&0u32.to_be_bytes());
+                            late.extend_from_slice(tid);
+                            late.extend_from_slice(&0x5566_7788_1122_3344u64.to_be_bytes());
+                            *self.captured_v6_connect.lock() = Some((late, target));
+                        }
+                        return Ok(buf.len());
+                    }
+                    match action {
+                        0 => {
+                            let mut reply = Vec::with_capacity(16);
+                            reply.extend_from_slice(&0u32.to_be_bytes());
+                            reply.extend_from_slice(tid);
+                            reply.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+                            let _ = self.incoming_tx.send((reply, target));
+                        }
+                        1 if buf.len() >= 98 => {
+                            let event = u32::from_be_bytes(buf[80..84].try_into().unwrap());
+                            let _ = self.events_tx.send((target, event));
+                            let mut reply = Vec::new();
+                            reply.extend_from_slice(&1u32.to_be_bytes());
+                            reply.extend_from_slice(tid);
+                            reply.extend_from_slice(&60u32.to_be_bytes());
+                            reply.extend_from_slice(&1u32.to_be_bytes());
+                            reply.extend_from_slice(&2u32.to_be_bytes());
+                            reply.extend_from_slice(&self.peer_v4.ip().octets());
+                            reply.extend_from_slice(&self.peer_v4.port().to_be_bytes());
+                            let _ = self.incoming_tx.send((reply, target));
+                        }
+                        _ => {}
+                    }
+                    Ok(buf.len())
+                })
+            }
+
+            fn recv_from<'a>(
+                &'a self,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, Result<(usize, SocketAddr), UdpError>> {
+                Box::pin(async move {
+                    let mut rx = self.incoming_rx.lock().await;
+                    let (pkt, addr) = rx.recv().await.ok_or(UdpError::Closed)?;
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    Ok((n, addr))
+                })
+            }
+        }
+
+        impl Network for SelectiveUdpNetwork {
+            fn connect_tcp(&self, _addr: SocketAddr) -> BoxFuture<'_, io::Result<BoxAsyncStream>> {
+                Box::pin(async { Err(io::Error::other("unused")) })
+            }
+
+            fn bind_udp(&self) -> BoxFuture<'_, io::Result<Arc<dyn CoreUdpSocket>>> {
+                let (tx, rx) = mpsc::unbounded_channel();
+                *self.late_v6_reply_tx.lock() = Some(tx.clone());
+                let sock = Arc::new(SelectiveUdpSocket {
+                    incoming_tx: tx,
+                    incoming_rx: tokio::sync::Mutex::new(rx),
+                    reply_v4: self.reply_v4,
+                    reply_v6: self.reply_v6,
+                    peer_v4: self.peer_v4,
+                    events_tx: self.events_tx.clone(),
+                    captured_v6_connect: Arc::clone(&self.captured_v6_connect),
+                });
+                let sock_dyn: Arc<dyn CoreUdpSocket> = sock;
+                Box::pin(async move { Ok(sock_dyn) })
+            }
+
+            fn resolve<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+            ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+                let addrs = self.resolved_addrs.clone();
+                Box::pin(async move { Ok(addrs) })
+            }
+
+            fn supports_ipv6(&self) -> bool {
+                true
+            }
+        }
+
+        let token = CancellationToken::new();
+        let v4_addr = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 2), 6969));
+        let v6_addr = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 6969));
+        let peer_v4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 11), 6881);
+
+        // Part 1: IPv4 replies immediately, IPv6 is silent -> `started` finishes after
+        // the 250 ms sibling grace (not 30 s), leaves zero pending UDP transactions,
+        // and `stopped` also finishes well inside Pulli's 2 s wait budget.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let net1 = Arc::new(SelectiveUdpNetwork {
+            resolved_addrs: vec![v4_addr, v6_addr],
+            reply_v4: true,
+            reply_v6: false,
+            peer_v4,
+            events_tx: ev_tx,
+            late_v6_reply_tx: Mutex::new(None),
+            captured_v6_connect: Arc::new(Mutex::new(None)),
+        });
+        let udp1 = UdpTrackerClient::new_with_network(token.clone(), net1.clone())
+            .await
+            .unwrap();
+        let trackers1 = TorrentTrackers::new(
+            vec![
+                "udp://v4-only-dualstack.test:6969/announce"
+                    .parse()
+                    .unwrap(),
+            ],
+            Vec::new(),
+            test_params(
+                ScriptedHttpClient::new(vec![]).0,
+                udp1.clone(),
+                &token,
+                Box::new(()),
+                false,
+            ),
+        );
+
+        let started_at = TokioInstant::now();
+        let mut peers = trackers1.start();
+        let first_peer = tokio::time::timeout(Duration::from_secs(2), peers.next())
+            .await
+            .expect("v4 peer must arrive after sibling grace, not 30 s timeout")
+            .unwrap();
+        assert_eq!(first_peer, SocketAddr::V4(peer_v4));
+        let start_elapsed = started_at.elapsed();
+        assert!(
+            start_elapsed <= DUAL_STACK_SIBLING_GRACE + Duration::from_millis(50),
+            "started took {start_elapsed:?}, expected <= ~250ms grace"
+        );
+        wait_status(&trackers1, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+        assert_eq!(
+            udp1.pending_transactions(),
+            0,
+            "dropping the silent v6 sibling must remove its pending transaction"
+        );
+        let (addr, ev) = ev_rx.recv().await.unwrap();
+        assert_eq!((addr, ev), (v4_addr, tracker_comms_udp::EVENT_STARTED));
+
+        // Feed the real late v6 connect reply (with the dropped transaction's ID)
+        // after the grace window: ignored cleanly with zero pending transactions.
+        let late_pkt = net1
+            .captured_v6_connect
+            .lock()
+            .take()
+            .expect("v6 connect attempt must have been sent");
+        if let Some(tx) = net1.late_v6_reply_tx.lock().clone() {
+            let _ = tx.send(late_pkt);
+        }
+
+        // `stopped` to the same tracker with silent IPv6 finishes inside Pulli's 2 s wait.
+        let stop_at = TokioInstant::now();
+        let stopped = trackers1.stop(None);
+        assert!(stopped.wait(Duration::from_secs(2)).await);
+        let stop_elapsed = stop_at.elapsed();
+        assert!(
+            stop_elapsed <= DUAL_STACK_SIBLING_GRACE + Duration::from_millis(50),
+            "stopped took {stop_elapsed:?}, expected <= ~250ms grace"
+        );
+        assert_eq!(
+            udp1.pending_transactions(),
+            0,
+            "stopped must leave zero pending UDP transactions after dropping silent v6"
+        );
+        let (stop_addr, stop_ev) = ev_rx.recv().await.unwrap();
+        assert_eq!(
+            (stop_addr, stop_ev),
+            (v4_addr, tracker_comms_udp::EVENT_STOPPED)
+        );
+
+        // Part 2: Both families silent -> fails within ONE `REQUEST_TIMEOUT` (30 s), not 60 s.
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let net2 = Arc::new(SelectiveUdpNetwork {
+            resolved_addrs: vec![v4_addr, v6_addr],
+            reply_v4: false,
+            reply_v6: false,
+            peer_v4,
+            events_tx: ev_tx2,
+            late_v6_reply_tx: Mutex::new(None),
+            captured_v6_connect: Arc::new(Mutex::new(None)),
+        });
+        let udp2 = UdpTrackerClient::new_with_network(token.clone(), net2)
+            .await
+            .unwrap();
+        let trackers2 = TorrentTrackers::new(
+            vec!["udp://both-silent.test:6969/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(
+                ScriptedHttpClient::new(vec![]).0,
+                udp2.clone(),
+                &token,
+                Box::new(()),
+                false,
+            ),
+        );
+
+        let fail_start = TokioInstant::now();
+        let _peers2 = trackers2.start();
+        wait_status(&trackers2, |s| {
+            matches!(s[0].state, TrackerState::Announcing)
+        })
+        .await;
+        // Advance paused virtual clock by one REQUEST_TIMEOUT (30 s): if the two
+        // families timed out sequentially (60 s) the tracker would still be Announcing.
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_millis(1)).await;
+        let failed = wait_status(&trackers2, |s| {
+            matches!(
+                s[0].state,
+                TrackerState::Failing {
+                    reason: TrackerFailureReason::TimedOut
+                }
+            )
+        })
+        .await;
+        assert_eq!(
+            failed[0].state,
+            TrackerState::Failing {
+                reason: TrackerFailureReason::TimedOut
+            }
+        );
+        let fail_elapsed = fail_start.elapsed();
+        assert!(
+            fail_elapsed <= REQUEST_TIMEOUT + Duration::from_millis(50),
+            "both silent families must time out within one REQUEST_TIMEOUT ({REQUEST_TIMEOUT:?}), took {fail_elapsed:?}"
+        );
+        assert_eq!(
+            udp2.pending_transactions(),
+            0,
+            "timed out dual-stack announce must leave zero pending transactions"
+        );
+        token.cancel();
+    }
 }

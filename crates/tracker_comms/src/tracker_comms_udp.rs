@@ -526,15 +526,25 @@ impl UdpTrackerClient {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_transactions(&self) -> usize {
+        self.state.locked.read().transactions.len()
+    }
+
     pub async fn announce_with_timeout(
         &self,
         tracker: SocketAddr,
         fields: AnnounceFields,
         timeout: Duration,
     ) -> Result<AnnounceResponse, UdpTrackerError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let connection_id = self.get_connection_id(tracker, timeout).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(UdpTrackerError::TimedOut);
+        }
         let request = Request::Announce(connection_id, fields);
-        let response = self.request(tracker, request, timeout).await?;
+        let response = self.request(tracker, request, remaining).await?;
         match response {
             Response::Announce(r) => Ok(r),
             _ => Err(UdpTrackerError::BadResponse),

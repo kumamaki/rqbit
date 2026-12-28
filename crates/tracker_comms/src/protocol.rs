@@ -28,6 +28,10 @@ pub(crate) const MIN_INTERVAL_CLAMP: Duration = Duration::from_secs(5);
 pub(crate) const MAX_INTERVAL_CLAMP: Duration = Duration::from_secs(24 * 3600);
 /// Per-request timeout for regular HTTP/UDP announces.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Grace window to wait for the sibling family on a dual-stack UDP tracker
+/// once the other family has already answered, so working dual-stack trackers
+/// still merge both peer lists without stalling on a silent family.
+pub(crate) const DUAL_STACK_SIBLING_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -548,14 +552,57 @@ async fn announce_udp(
             })
         }
         UdpTrackerResolveResult::Two(v4, v6) => {
-            let (r4, r6) = tokio::join!(
-                config
-                    .udp_client
-                    .announce_with_timeout(v4.into(), fields, timeout),
-                config
-                    .udp_client
-                    .announce_with_timeout(v6.into(), fields, timeout)
-            );
+            let deadline = tokio::time::Instant::now() + timeout;
+            let f4 = config
+                .udp_client
+                .announce_with_timeout(v4.into(), fields, timeout);
+            let f6 = config
+                .udp_client
+                .announce_with_timeout(v6.into(), fields, timeout);
+            tokio::pin!(f4);
+            tokio::pin!(f6);
+
+            let (r4, r6) = tokio::select! {
+                res4 = &mut f4 => match res4 {
+                    Ok(a4) => {
+                        let grace = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(DUAL_STACK_SIBLING_GRACE);
+                        let res6 = tokio::time::timeout(grace, &mut f6)
+                            .await
+                            .unwrap_or(Err(UdpTrackerError::TimedOut));
+                        (Ok(a4), res6)
+                    }
+                    Err(e4) => {
+                        let remaining = deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        let res6 = tokio::time::timeout(remaining, &mut f6)
+                            .await
+                            .unwrap_or(Err(UdpTrackerError::TimedOut));
+                        (Err(e4), res6)
+                    }
+                },
+                res6 = &mut f6 => match res6 {
+                    Ok(a6) => {
+                        let grace = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(DUAL_STACK_SIBLING_GRACE);
+                        let res4 = tokio::time::timeout(grace, &mut f4)
+                            .await
+                            .unwrap_or(Err(UdpTrackerError::TimedOut));
+                        (res4, Ok(a6))
+                    }
+                    Err(e6) => {
+                        let remaining = deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        let res4 = tokio::time::timeout(remaining, &mut f4)
+                            .await
+                            .unwrap_or(Err(UdpTrackerError::TimedOut));
+                        (res4, Err(e6))
+                    }
+                },
+            };
+
             match (r4, r6) {
                 (Ok(a4), Ok(a6)) => {
                     let mut peers = a4.addrs;
