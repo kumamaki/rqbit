@@ -3,6 +3,9 @@ use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::{BoxFuture, Shared};
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, trace, trace_span};
 use url::Url;
@@ -61,11 +64,72 @@ pub(crate) struct SharedConfig {
     pub(crate) enabled: bool,
 }
 
+/// One-shot handoff supplying post-collect stats to a spawned `completed` task.
+/// Whichever side (`driver_loop` after releasing the announcer lock, or `stop()`
+/// with its snapshotted `final_stats`) arrives first delivers the stats once.
+#[derive(Clone)]
+pub(crate) struct CompletedStatsSlot(Arc<Mutex<Option<oneshot::Sender<TrackerCommsStats>>>>);
+
+impl CompletedStatsSlot {
+    pub(crate) fn new(tx: oneshot::Sender<TrackerCommsStats>) -> Self {
+        Self(Arc::new(Mutex::new(Some(tx))))
+    }
+
+    pub(crate) fn send(&self, stats: TrackerCommsStats) {
+        if let Some(tx) = self.0.lock().take() {
+            let _ = tx.send(stats);
+        }
+    }
+}
+
+pub(crate) struct InFlightCompleted {
+    fut: Shared<BoxFuture<'static, ()>>,
+    cancel: CancellationToken,
+    stats_slot: CompletedStatsSlot,
+}
+
+impl InFlightCompleted {
+    pub(crate) fn new(
+        fut: Shared<BoxFuture<'static, ()>>,
+        cancel: CancellationToken,
+        stats_slot: CompletedStatsSlot,
+    ) -> Self {
+        Self {
+            fut,
+            cancel,
+            stats_slot,
+        }
+    }
+
+    pub(crate) fn supply_stats(&self, stats: TrackerCommsStats) {
+        self.stats_slot.send(stats);
+    }
+
+    pub(crate) async fn wait(mut self) {
+        (&mut self.fut).await;
+    }
+}
+
+impl Drop for InFlightCompleted {
+    fn drop(&mut self) {
+        // Dropping before completion (e.g. suppress, timeout, or discarded tracker) aborts
+        // the spawned request immediately; after completion this is a no-op.
+        self.cancel.cancel();
+    }
+}
+
+pub(crate) enum PendingCompleted {
+    None,
+    Send,
+    InFlight(InFlightCompleted),
+}
+
 pub(crate) struct StoppedTarget {
     pub(crate) url: Url,
     pub(crate) protocol: Protocol,
     pub(crate) tracker_id: Option<String>,
     pub(crate) resolved: Option<UdpTrackerResolveResult>,
+    pub(crate) completed: PendingCompleted,
 }
 
 pub(crate) struct AnnounceJob {
@@ -226,9 +290,25 @@ pub(crate) async fn execute_announce(
     }
 }
 
+pub(crate) async fn send_completed_once(
+    config: &SharedConfig,
+    target: &StoppedTarget,
+    stats: TrackerCommsStats,
+) -> Result<(), TrackerFailureReason> {
+    let span = debug_span!(
+        parent: None,
+        "tracker_completed_one",
+        tracker = %RedactedTrackerUrl(&target.url),
+        info_hash = ?config.info_hash
+    );
+    send_once_event(config, target, TrackerRequestEvent::Completed, stats)
+        .instrument(span)
+        .await
+}
+
 pub(crate) async fn send_stopped_once(
     config: &SharedConfig,
-    target: StoppedTarget,
+    target: &StoppedTarget,
     stats: TrackerCommsStats,
 ) -> Result<(), TrackerFailureReason> {
     let span = debug_span!(
@@ -237,17 +317,27 @@ pub(crate) async fn send_stopped_once(
         tracker = %RedactedTrackerUrl(&target.url),
         info_hash = ?config.info_hash
     );
+    send_once_event(config, target, TrackerRequestEvent::Stopped, stats)
+        .instrument(span)
+        .await
+}
+
+async fn send_once_event(
+    config: &SharedConfig,
+    target: &StoppedTarget,
+    event: TrackerRequestEvent,
+    stats: TrackerCommsStats,
+) -> Result<(), TrackerFailureReason> {
     match target.protocol {
         Protocol::Http => {
             let _ = announce_http(
                 config,
                 &target.url,
-                Some(TrackerRequestEvent::Stopped),
+                Some(event),
                 target.tracker_id.as_deref(),
                 stats,
                 STOPPED_ANNOUNCE_TIMEOUT,
             )
-            .instrument(span)
             .await?;
             Ok(())
         }
@@ -255,12 +345,11 @@ pub(crate) async fn send_stopped_once(
             let _ = announce_udp(
                 config,
                 &target.url,
-                Some(TrackerRequestEvent::Stopped),
+                Some(event),
                 target.resolved,
                 stats,
                 STOPPED_ANNOUNCE_TIMEOUT,
             )
-            .instrument(span)
             .await?;
             Ok(())
         }

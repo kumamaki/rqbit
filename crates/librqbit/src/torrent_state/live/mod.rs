@@ -1123,28 +1123,32 @@ impl TorrentStateLive {
         let selected_finished = chunks.is_finished();
         let notify_tracker_completed = chunks.is_whole_torrent_finished()
             && !self.completed_notified.swap(true, Ordering::AcqRel);
-        if selected_finished {
+        let disconnect_full_peers = if selected_finished {
             if chunks.get_selected_pieces()[id.get_usize()] {
                 locked.try_flush_bitv(&self.shared, false);
                 info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
             }
-            self.finished_notify.notify_waiters();
-
-            if !self.has_active_streams_unfinished_files(locked) {
-                // prevent deadlocks.
-                drop(g);
-                // There is not point being connected to peers that have all the torrent, when
-                // we don't need anything from them, and they don't need anything from us.
-                self.disconnect_all_peers_that_have_full_torrent();
-            } else {
-                drop(g);
-            }
+            !self.has_active_streams_unfinished_files(locked)
         } else {
-            drop(g);
-        }
+            false
+        };
 
+        // Record `completed` on the announcer while still holding the state lock so any caller
+        // observing `is_finished()` (via `stats()` or `wait_until_completed()`) and immediately
+        // deleting/stopping the torrent happens-after `completed()` is queued.
+        // `TorrentTrackers::completed()` only takes its own leaf lock.
         if notify_tracker_completed {
             self.shared.announcer.completed();
+        }
+        drop(g);
+
+        if selected_finished {
+            self.finished_notify.notify_waiters();
+            if disconnect_full_peers {
+                // There is no point being connected to peers that have all the torrent, when
+                // we don't need anything from them, and they don't need anything from us.
+                self.disconnect_all_peers_that_have_full_torrent();
+            }
         }
         Ok(())
     }

@@ -2057,3 +2057,136 @@ async fn test_failed_initial_check_and_dropped_magnet_stop_announcer() {
     mock_peer_task2.abort();
     session.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_delete_immediately_after_wait_until_completed_sends_completed_then_stopped() {
+    let seed_dir = create_default_random_dir_with_torrents(1, 16 * 1024, Some("rqbit_del_seed"));
+    let torrent = create_torrent(
+        seed_dir.path(),
+        crate::CreateTorrentOptions {
+            piece_length: Some(16 * 1024),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let torrent_bytes = torrent.as_bytes().unwrap();
+
+    let (seeder_tx, _) = mpsc::unbounded_channel();
+    let seeder = Session::new_with_opts(
+        seed_dir.path().to_path_buf(),
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            disable_trackers: true,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            http_client: Some(Arc::new(MockTrackerHttpClient {
+                peers: Vec::new(),
+                interval: 300,
+                min_interval: None,
+                tx: seeder_tx,
+                hang_on_stopped: None,
+                stopped_arrived: Mutex::new(None),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let _seeder_handle = seeder
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(seed_dir.path().to_str().unwrap().to_owned()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    let seeder_v4 = match seeder.listen_addr().unwrap() {
+        SocketAddr::V4(addr) => addr,
+        SocketAddr::V6(_) => unreachable!("seeder bound to IPv4 localhost"),
+    };
+
+    let (http_tx, mut http_rx) = mpsc::unbounded_channel();
+    let client_dir = TempDir::with_prefix("rqbit_del_out").unwrap();
+    let client = Session::new_with_opts(
+        client_dir.path().to_path_buf(),
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            http_client: Some(Arc::new(MockTrackerHttpClient {
+                // Deliver the seeder via the `started` response so `started_acked` is guaranteed
+                // before any piece can arrive — no race and no poll loop.
+                peers: vec![seeder_v4],
+                interval: 300,
+                min_interval: None,
+                tx: http_tx,
+                hang_on_stopped: None,
+                stopped_arrived: Mutex::new(None),
+            })),
+            trackers: HashSet::from(["http://delete-after-complete.invalid/announce"
+                .parse()
+                .unwrap()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let handle = client
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+
+    let started = tokio::time::timeout(Duration::from_secs(10), http_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.event.as_deref(), Some("started"));
+
+    // Immediately delete as soon as `wait_until_completed` resolves (Pulli's non-seeding path).
+    tokio::time::timeout(Duration::from_secs(10), handle.wait_until_completed())
+        .await
+        .unwrap()
+        .unwrap();
+    client.delete(handle.id().into(), false).await.unwrap();
+    assert!(client.wait_stopped(Duration::from_secs(2)).await);
+
+    let completed = tokio::time::timeout(Duration::from_secs(5), http_rx.recv())
+        .await
+        .expect("expected completed announce after immediate delete")
+        .unwrap();
+    assert_eq!(completed.event.as_deref(), Some("completed"));
+    assert_eq!(completed.left, Some(0));
+
+    let stopped = tokio::time::timeout(Duration::from_secs(5), http_rx.recv())
+        .await
+        .expect("expected stopped announce after completed")
+        .unwrap();
+    assert_eq!(stopped.event.as_deref(), Some("stopped"));
+    assert_eq!(stopped.left, Some(0));
+    assert!(
+        http_rx.try_recv().is_err(),
+        "expected exactly started, completed, stopped"
+    );
+
+    seeder.stop().await;
+    client.stop().await;
+}

@@ -9,15 +9,16 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, FuturesUnordered};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span};
 use url::Url;
 
 use crate::protocol::{
-    AnnounceJob, AnnounceOutcome, Protocol, SharedConfig, StoppedTarget, UdpTrackerResolveResult,
-    execute_announce, send_stopped_once,
+    AnnounceJob, AnnounceOutcome, CompletedStatsSlot, InFlightCompleted, PendingCompleted,
+    Protocol, SharedConfig, StoppedTarget, UdpTrackerResolveResult, execute_announce,
+    send_completed_once, send_stopped_once,
 };
 use crate::redact::RedactedTrackerUrl;
 use crate::tracker_comms_http::TrackerRequestEvent;
@@ -36,6 +37,16 @@ const RETRY_MAX: Duration = Duration::from_secs(600);
 /// (which includes all UDP trackers).
 const REANNOUNCE_FLOOR: Duration = Duration::from_secs(60);
 
+type PendingAnnounce = BoxFuture<'static, Option<AnnounceOutcome>>;
+
+enum DueJob {
+    Regular(AnnounceJob),
+    Completed {
+        stats_slot: CompletedStatsSlot,
+        outcome_rx: oneshot::Receiver<AnnounceOutcome>,
+    },
+}
+
 struct TrackerEntry {
     id: u64,
     url: Url,
@@ -52,6 +63,7 @@ struct TrackerEntry {
     needs_started: bool,
     started_acked: bool,
     pending_completed: bool,
+    in_flight_completed: Option<InFlightCompleted>,
     tracker_id: Option<String>,
     resolved: Option<UdpTrackerResolveResult>,
     disabled: bool,
@@ -108,6 +120,7 @@ impl TrackerEntry {
             needs_started: true,
             started_acked: false,
             pending_completed: false,
+            in_flight_completed: None,
             tracker_id: None,
             resolved: None,
             disabled,
@@ -125,6 +138,7 @@ impl TrackerEntry {
         self.needs_started = true;
         self.started_acked = false;
         self.pending_completed = false;
+        self.in_flight_completed = None;
     }
 
     fn next_event(&self) -> Option<TrackerRequestEvent> {
@@ -165,15 +179,27 @@ impl TrackerEntry {
         }
     }
 
-    fn to_stopped_target(&self) -> Option<StoppedTarget> {
+    fn take_stopped_target(&mut self, include_completed: bool) -> Option<StoppedTarget> {
+        let in_flight_completed = self.in_flight_completed.take();
+        let pending_completed = std::mem::take(&mut self.pending_completed);
         if !self.started_acked || self.disabled {
             return None;
         }
+        let completed = if !include_completed {
+            PendingCompleted::None
+        } else if let Some(in_flight) = in_flight_completed {
+            PendingCompleted::InFlight(in_flight)
+        } else if pending_completed {
+            PendingCompleted::Send
+        } else {
+            PendingCompleted::None
+        };
         Some(StoppedTarget {
             url: self.url.clone(),
             protocol: self.protocol,
             tracker_id: self.tracker_id.clone(),
             resolved: self.resolved,
+            completed,
         })
     }
 }
@@ -225,6 +251,7 @@ impl TrackersState {
 pub struct TorrentTrackers {
     config: Arc<SharedConfig>,
     stats: Box<dyn TorrentStatsProvider>,
+    /// Lock order: torrent state first, then this lock; never call `self.stats.get()` while holding it.
     state: Mutex<TrackersState>,
 }
 
@@ -388,7 +415,7 @@ impl TorrentTrackers {
     pub fn completed(&self) {
         let wake = {
             let mut g = self.state.lock();
-            if !self.config.enabled {
+            if !self.config.enabled || g.suppressed_stopped {
                 return;
             }
             let Some(wake) = g.active_run.as_ref().map(|r| Arc::clone(&r.wake)) else {
@@ -529,10 +556,10 @@ impl TorrentTrackers {
 
             let mut removed = Vec::new();
             let mut retained_added = Vec::new();
-            for entry in existing_added {
+            for mut entry in existing_added {
                 if desired_set.contains(&entry.url) {
                     retained_added.push(entry);
-                } else if let Some(target) = entry.to_stopped_target() {
+                } else if let Some(target) = entry.take_stopped_target(false) {
                     removed.push(target);
                 }
             }
@@ -588,11 +615,11 @@ impl TorrentTrackers {
             g.is_private = true;
             let mut removed = Vec::new();
             let mut kept = Vec::new();
-            for entry in std::mem::take(&mut g.entries) {
+            for mut entry in std::mem::take(&mut g.entries) {
                 match entry.origin {
                     TrackerOrigin::Torrent => kept.push(entry),
                     TrackerOrigin::Added => {
-                        if let Some(target) = entry.to_stopped_target() {
+                        if let Some(target) = entry.take_stopped_target(false) {
                             removed.push(target);
                         }
                     }
@@ -601,7 +628,7 @@ impl TorrentTrackers {
             let active_id = kept.iter().find(|e| !e.disabled).map(|e| e.id);
             for entry in &mut kept {
                 if Some(entry.id) != active_id {
-                    if let Some(target) = entry.to_stopped_target() {
+                    if let Some(target) = entry.take_stopped_target(false) {
                         removed.push(target);
                     }
                     if !entry.disabled {
@@ -624,12 +651,16 @@ impl TorrentTrackers {
         }
     }
 
-    /// Suppresses future `stopped` announces and cancels any already in flight
-    /// (for closed tunnel or app quit).
+    /// Suppresses future `stopped` (and owed `completed`) announces and cancels
+    /// any already in flight (for closed tunnel or app quit).
     pub fn suppress_stopped_announces(&self) {
         let active: Vec<StoppedAnnounces> = {
             let mut g = self.state.lock();
             g.suppressed_stopped = true;
+            for entry in &mut g.entries {
+                entry.pending_completed = false;
+                entry.in_flight_completed = None;
+            }
             std::mem::take(&mut g.active_stopped)
         };
         for handle in active {
@@ -639,6 +670,10 @@ impl TorrentTrackers {
 
     /// Stops regular announcing and spawns detached `stopped` announces for
     /// every tracker that acknowledged `started` (unless suppressed).
+    ///
+    /// Any `completed` announce already in flight on a tracker is allowed to
+    /// finish (never cancelled and resent); an owed `completed` not yet sent is
+    /// sent once; then `stopped` follows on the same tracker.
     ///
     /// Pass `final_stats` snapshotted before closing files / dropping the
     /// torrent so the detached task holds zero torrent references.
@@ -657,10 +692,9 @@ impl TorrentTrackers {
                 .entries
                 .iter_mut()
                 .filter_map(|entry| {
-                    let target = entry.to_stopped_target();
+                    let target = entry.take_stopped_target(should_send);
                     entry.in_flight = false;
                     entry.started_acked = false;
-                    entry.pending_completed = false;
                     entry.next_at = None;
                     target
                 })
@@ -712,10 +746,20 @@ impl TorrentTrackers {
         let fut = tokio::spawn(
             async move {
                 let mut futs = FuturesUnordered::new();
-                for target in targets {
+                for mut target in targets {
                     let cfg = Arc::clone(&config);
                     futs.push(async move {
-                        let _ = send_stopped_once(&cfg, target, stats).await;
+                        match std::mem::replace(&mut target.completed, PendingCompleted::None) {
+                            PendingCompleted::None => {}
+                            PendingCompleted::InFlight(in_flight) => {
+                                in_flight.supply_stats(stats);
+                                in_flight.wait().await;
+                            }
+                            PendingCompleted::Send => {
+                                let _ = send_completed_once(&cfg, &target, stats).await;
+                            }
+                        }
+                        let _ = send_stopped_once(&cfg, &target, stats).await;
                     });
                 }
                 let run_all = async { while futs.next().await.is_some() {} };
@@ -746,15 +790,26 @@ impl TorrentTrackers {
         run_cancel: CancellationToken,
         wake: Arc<Notify>,
     ) {
-        let mut in_flight: FuturesUnordered<BoxFuture<'static, AnnounceOutcome>> =
-            FuturesUnordered::new();
+        let mut in_flight: FuturesUnordered<PendingAnnounce> = FuturesUnordered::new();
 
         while let Some((due_jobs, next_deadline)) = self.collect_due_jobs(run_id) {
-            for job in due_jobs {
+            for due in due_jobs {
                 let stats = self.stats.get();
-                let cfg = Arc::clone(&self.config);
-                let fut = async move { execute_announce(&cfg, job, stats).await }.boxed();
-                in_flight.push(fut);
+                match due {
+                    DueJob::Regular(job) => {
+                        let cfg = Arc::clone(&self.config);
+                        in_flight.push(
+                            async move { Some(execute_announce(&cfg, job, stats).await) }.boxed(),
+                        );
+                    }
+                    DueJob::Completed {
+                        stats_slot,
+                        outcome_rx,
+                    } => {
+                        stats_slot.send(stats);
+                        in_flight.push(async move { outcome_rx.await.ok() }.boxed());
+                    }
+                }
             }
 
             let sleep_fut = async {
@@ -771,7 +826,9 @@ impl TorrentTrackers {
                 }
                 _ = wake.notified() => {}
                 Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
-                    if !self.apply_outcome(run_id, outcome) {
+                    if let Some(outcome) = outcome
+                        && !self.apply_outcome(run_id, outcome)
+                    {
                         break;
                     }
                 }
@@ -780,7 +837,7 @@ impl TorrentTrackers {
         }
     }
 
-    fn collect_due_jobs(&self, run_id: u64) -> Option<(Vec<AnnounceJob>, Option<TokioInstant>)> {
+    fn collect_due_jobs(&self, run_id: u64) -> Option<(Vec<DueJob>, Option<TokioInstant>)> {
         let now = TokioInstant::now();
         let mut g = self.state.lock();
         if g.active_run.as_ref().is_none_or(|r| r.id != run_id) {
@@ -804,17 +861,68 @@ impl TorrentTrackers {
                     earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
                 }
                 _ => {
+                    let event = entry.next_event();
                     entry.in_flight = true;
                     entry.last_attempt = Some(now);
                     entry.next_at = None;
-                    jobs.push(AnnounceJob {
+                    let job = AnnounceJob {
                         entry_id: entry.id,
                         url: entry.url.clone(),
                         protocol: entry.protocol,
-                        event: entry.next_event(),
+                        event,
                         tracker_id: entry.tracker_id.clone(),
                         resolved: entry.resolved,
-                    });
+                    };
+                    if event == Some(TrackerRequestEvent::Completed) {
+                        // Spawn `completed` under its own child of `session_cancel` and store
+                        // the handle on the entry atomically under `self.state` so `stop()`
+                        // can hand over the in-flight request without cancelling or resending.
+                        // Stats are read after releasing `self.state` and sent over `stats_slot`.
+                        let cancel = self.config.session_cancel.child_token();
+                        let cancel_child = cancel.clone();
+                        let (stats_tx, stats_rx) = oneshot::channel();
+                        let stats_slot = CompletedStatsSlot::new(stats_tx);
+                        let (outcome_tx, outcome_rx) = oneshot::channel();
+                        let cfg = Arc::clone(&self.config);
+                        let span = debug_span!(
+                            parent: None,
+                            "tracker_completed_inflight",
+                            info_hash = ?self.config.info_hash
+                        );
+                        let completed_fut = tokio::spawn(
+                            async move {
+                                let stats = tokio::select! {
+                                    biased;
+                                    _ = cancel_child.cancelled() => return,
+                                    res = stats_rx => match res {
+                                        Ok(stats) => stats,
+                                        Err(_) => return,
+                                    },
+                                };
+                                let outcome = tokio::select! {
+                                    biased;
+                                    _ = cancel_child.cancelled() => return,
+                                    outcome = execute_announce(&cfg, job, stats) => outcome,
+                                };
+                                let _ = outcome_tx.send(outcome);
+                            }
+                            .instrument(span),
+                        )
+                        .map(|_| ())
+                        .boxed()
+                        .shared();
+                        entry.in_flight_completed = Some(InFlightCompleted::new(
+                            completed_fut,
+                            cancel,
+                            stats_slot.clone(),
+                        ));
+                        jobs.push(DueJob::Completed {
+                            stats_slot,
+                            outcome_rx,
+                        });
+                    } else {
+                        jobs.push(DueJob::Regular(job));
+                    }
                 }
             }
         }
@@ -847,6 +955,9 @@ impl TorrentTrackers {
                 return true;
             };
             entry.in_flight = false;
+            if outcome.event == Some(TrackerRequestEvent::Completed) {
+                entry.in_flight_completed = None;
+            }
 
             match outcome.result {
                 Ok(success) => {
@@ -895,14 +1006,15 @@ impl TorrentTrackers {
                     let mut left_target = None;
                     let mut carry_completed = false;
                     if is_private && let Some(next_id) = next_private {
-                        if !suppressed_stopped && self.config.enabled {
-                            left_target = entry.to_stopped_target();
-                        }
                         carry_completed = entry.pending_completed
                             || outcome.event == Some(TrackerRequestEvent::Completed);
+                        if !suppressed_stopped && self.config.enabled {
+                            left_target = entry.take_stopped_target(false);
+                        } else {
+                            let _ = entry.take_stopped_target(false);
+                        }
                         entry.started_acked = false;
                         entry.needs_started = true;
-                        entry.pending_completed = false;
                         g.active_private_id = Some(next_id);
                     }
                     if carry_completed
@@ -945,7 +1057,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
-    use tokio::sync::oneshot;
 
     #[derive(Debug)]
     struct AtomicStats {
@@ -2041,5 +2152,395 @@ mod tests {
         // Cancelling the session token (as on Session drop) terminates `stopped` immediately.
         token.cancel();
         assert!(stopped.wait(Duration::from_millis(50)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_right_after_completed_sends_completed_then_stopped() {
+        let token = CancellationToken::new();
+        let udp_client = make_idle_udp_client(&token).await;
+        let stats = AtomicStats::new(TrackerCommsStats::Known {
+            uploaded_bytes: 0,
+            downloaded_bytes: 0,
+            left_bytes: 4096,
+        });
+        let (http, mut http_rx) = ScriptedHttpClient::new(vec![
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+        ]);
+
+        let trackers = TorrentTrackers::new(
+            vec!["http://owed-completed.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(
+                http,
+                udp_client,
+                &token,
+                Box::new(SharedStats(Arc::clone(&stats))),
+                false,
+            ),
+        );
+
+        let _stream = trackers.start();
+        let started = http_rx.recv().await.unwrap();
+        assert_eq!(started.event.as_deref(), Some("started"));
+        wait_status(&trackers, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+
+        let final_stats = TrackerCommsStats::Known {
+            uploaded_bytes: 0,
+            downloaded_bytes: 4096,
+            left_bytes: 0,
+        };
+        stats.set(final_stats);
+        // Stop immediately after `completed()` with no yield in between so the driver
+        // has not sent `completed` yet; stop owns sending `completed` once, then `stopped`.
+        trackers.completed();
+        let stopped = trackers.stop(Some(final_stats));
+        assert!(stopped.wait(Duration::from_secs(2)).await);
+
+        let completed_req = http_rx.recv().await.unwrap();
+        assert_eq!(completed_req.event.as_deref(), Some("completed"));
+        assert_eq!(completed_req.left, Some(0));
+
+        let stopped_req = http_rx.recv().await.unwrap();
+        assert_eq!(stopped_req.event.as_deref(), Some("stopped"));
+        assert_eq!(stopped_req.left, Some(0));
+        assert!(
+            http_rx.try_recv().is_err(),
+            "no extra announces after completed + stopped"
+        );
+        token.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_while_completed_in_flight_finishes_it_without_resending_then_stops() {
+        let token = CancellationToken::new();
+        let udp_client = make_idle_udp_client(&token).await;
+        let stats = AtomicStats::new(TrackerCommsStats::Known {
+            uploaded_bytes: 0,
+            downloaded_bytes: 0,
+            left_bytes: 4096,
+        });
+        let (completed_arrived_tx, completed_arrived_rx) = oneshot::channel();
+        let release_completed = Arc::new(Notify::new());
+        let (http, mut http_rx) = ScriptedHttpClient::new(vec![
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+            ScriptedHttpReply::Gated {
+                arrived: Mutex::new(Some(completed_arrived_tx)),
+                release: Arc::clone(&release_completed),
+                reply: Ok(HttpResponse {
+                    status: 200,
+                    body: bencode_ok_response(120, None, None, None, None, &[]),
+                }),
+            },
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+        ]);
+
+        let trackers = TorrentTrackers::new(
+            vec!["http://inflight-completed.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(
+                http,
+                udp_client,
+                &token,
+                Box::new(SharedStats(Arc::clone(&stats))),
+                false,
+            ),
+        );
+
+        let _stream = trackers.start();
+        let started = http_rx.recv().await.unwrap();
+        assert_eq!(started.event.as_deref(), Some("started"));
+        wait_status(&trackers, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+
+        let final_stats = TrackerCommsStats::Known {
+            uploaded_bytes: 0,
+            downloaded_bytes: 4096,
+            left_bytes: 0,
+        };
+        stats.set(final_stats);
+        trackers.completed();
+        let completed_req = completed_arrived_rx.await.unwrap();
+        assert_eq!(completed_req.event.as_deref(), Some("completed"));
+        let logged_completed = http_rx.recv().await.unwrap();
+        assert_eq!(logged_completed.event.as_deref(), Some("completed"));
+
+        // Stop while that `completed` request is still open on the wire.
+        let stopped = trackers.stop(Some(final_stats));
+        assert!(!stopped.is_finished());
+        // Drive any ready tasks once: neither a duplicate `completed` nor an early `stopped`
+        // may be sent before the in-flight `completed` completes.
+        tokio::task::yield_now().await;
+        assert!(
+            http_rx.try_recv().is_err(),
+            "must not resend completed or send stopped while in-flight completed is open"
+        );
+
+        // Release the single in-flight `completed`; `stopped` must follow immediately.
+        release_completed.notify_one();
+        assert!(stopped.wait(Duration::from_secs(2)).await);
+
+        let stopped_req = http_rx.recv().await.unwrap();
+        assert_eq!(stopped_req.event.as_deref(), Some("stopped"));
+        assert!(
+            http_rx.try_recv().is_err(),
+            "completed must never be sent twice"
+        );
+        token.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_suppress_cancels_inflight_and_owed_completed_and_sends_nothing() {
+        let token = CancellationToken::new();
+        let udp_client = make_idle_udp_client(&token).await;
+
+        // Part 1: In-flight `completed` handed to `stop()` is cancelled immediately on suppress,
+        // and no `stopped` follows.
+        let (completed_arrived_tx, completed_arrived_rx) = oneshot::channel();
+        let never_release = Arc::new(Notify::new());
+        let (http1, mut http1_rx) = ScriptedHttpClient::new(vec![
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+            ScriptedHttpReply::Gated {
+                arrived: Mutex::new(Some(completed_arrived_tx)),
+                release: never_release,
+                reply: Ok(HttpResponse {
+                    status: 200,
+                    body: bencode_ok_response(120, None, None, None, None, &[]),
+                }),
+            },
+        ]);
+
+        let trackers1 = TorrentTrackers::new(
+            vec!["http://suppress-inflight.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(http1, udp_client.clone(), &token, Box::new(()), false),
+        );
+        let _stream1 = trackers1.start();
+        let _ = http1_rx.recv().await.unwrap();
+        wait_status(&trackers1, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+
+        trackers1.completed();
+        let _ = completed_arrived_rx.await.unwrap();
+        let _ = http1_rx.recv().await.unwrap();
+
+        let stopped1 = trackers1.stop(None);
+        assert!(!stopped1.is_finished());
+        trackers1.suppress_stopped_announces();
+        assert!(stopped1.wait(Duration::from_millis(50)).await);
+        assert!(
+            http1_rx.try_recv().is_err(),
+            "suppress must cancel in-flight completed and send no stopped"
+        );
+
+        // Part 2: Owed `completed` suppressed before `stop()` sends neither `completed` nor `stopped`.
+        let (http2, mut http2_rx) =
+            ScriptedHttpClient::new(vec![ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            }))]);
+        let trackers2 = TorrentTrackers::new(
+            vec!["http://suppress-owed.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(http2, udp_client, &token, Box::new(()), false),
+        );
+        let _stream2 = trackers2.start();
+        let _ = http2_rx.recv().await.unwrap();
+        wait_status(&trackers2, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+
+        trackers2.completed();
+        trackers2.suppress_stopped_announces();
+        let stopped2 = trackers2.stop(None);
+        assert!(stopped2.wait(Duration::from_millis(50)).await);
+        assert!(
+            http2_rx.try_recv().is_err(),
+            "suppress before stop must send neither completed nor stopped"
+        );
+        token.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_unfinished_sends_only_stopped_and_unacked_started_sends_neither() {
+        let token = CancellationToken::new();
+        let udp_client = make_idle_udp_client(&token).await;
+
+        // Part 1: Unfinished torrent (started acked, never completed) sends only `stopped`.
+        let (http1, mut http1_rx) = ScriptedHttpClient::new(vec![
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+        ]);
+        let trackers1 = TorrentTrackers::new(
+            vec!["http://unfinished.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(http1, udp_client.clone(), &token, Box::new(()), false),
+        );
+        let _stream1 = trackers1.start();
+        let started1 = http1_rx.recv().await.unwrap();
+        assert_eq!(started1.event.as_deref(), Some("started"));
+        wait_status(&trackers1, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+
+        let stopped1 = trackers1.stop(None);
+        assert!(stopped1.wait(Duration::from_secs(2)).await);
+        let req1 = http1_rx.recv().await.unwrap();
+        assert_eq!(req1.event.as_deref(), Some("stopped"));
+        assert!(http1_rx.try_recv().is_err());
+
+        // Part 2: `started` not yet acked when `completed()` + `stop()` happen -> sends neither.
+        let (started_arrived_tx, started_arrived_rx) = oneshot::channel();
+        let never_release = Arc::new(Notify::new());
+        let (http2, mut http2_rx) = ScriptedHttpClient::new(vec![ScriptedHttpReply::Gated {
+            arrived: Mutex::new(Some(started_arrived_tx)),
+            release: never_release,
+            reply: Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            }),
+        }]);
+        let trackers2 = TorrentTrackers::new(
+            vec!["http://unacked-started.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(http2, udp_client, &token, Box::new(()), false),
+        );
+        let _stream2 = trackers2.start();
+        let _ = started_arrived_rx.await.unwrap();
+        let _ = http2_rx.recv().await.unwrap();
+
+        trackers2.completed();
+        let stopped2 = trackers2.stop(None);
+        assert!(stopped2.wait(Duration::from_millis(50)).await);
+        assert!(
+            http2_rx.try_recv().is_err(),
+            "unacked started must emit neither completed nor stopped"
+        );
+        token.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_completed_reads_stats_after_collect_not_before() {
+        use std::sync::{OnceLock, Weak};
+
+        // Reports `left = 0` only once the announcer has transitioned the entry
+        // into `Announcing` (i.e. after `collect_due_jobs` released the lock).
+        // Calling `statuses()` inside `get()` also proves `self.state` is not held.
+        struct PostCollectStats {
+            trackers: Arc<OnceLock<Weak<TorrentTrackers>>>,
+            started_done: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl TorrentStatsProvider for PostCollectStats {
+            fn get(&self) -> TrackerCommsStats {
+                let is_announcing = self
+                    .trackers
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|t| {
+                        t.statuses()
+                            .first()
+                            .is_some_and(|s| matches!(s.state, TrackerState::Announcing))
+                    });
+                if self.started_done.load(std::sync::atomic::Ordering::Acquire) && is_announcing {
+                    TrackerCommsStats::Known {
+                        uploaded_bytes: 0,
+                        downloaded_bytes: 4096,
+                        left_bytes: 0,
+                    }
+                } else {
+                    TrackerCommsStats::Known {
+                        uploaded_bytes: 0,
+                        downloaded_bytes: 0,
+                        left_bytes: 4096,
+                    }
+                }
+            }
+        }
+
+        let token = CancellationToken::new();
+        let udp_client = make_idle_udp_client(&token).await;
+        let trackers_slot = Arc::new(OnceLock::new());
+        let started_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (http, mut http_rx) = ScriptedHttpClient::new(vec![
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+            ScriptedHttpReply::Immediate(Ok(HttpResponse {
+                status: 200,
+                body: bencode_ok_response(120, None, None, None, None, &[]),
+            })),
+        ]);
+
+        let trackers = TorrentTrackers::new(
+            vec!["http://post-collect-stats.test/announce".parse().unwrap()],
+            Vec::new(),
+            test_params(
+                http,
+                udp_client,
+                &token,
+                Box::new(PostCollectStats {
+                    trackers: Arc::clone(&trackers_slot),
+                    started_done: Arc::clone(&started_done),
+                }),
+                false,
+            ),
+        );
+        let _ = trackers_slot.set(Arc::downgrade(&trackers));
+
+        let _stream = trackers.start();
+        let started = http_rx.recv().await.unwrap();
+        assert_eq!(started.event.as_deref(), Some("started"));
+        assert_eq!(started.left, Some(4096));
+        wait_status(&trackers, |s| {
+            matches!(s[0].state, TrackerState::Working { .. })
+        })
+        .await;
+
+        started_done.store(true, std::sync::atomic::Ordering::Release);
+        trackers.completed();
+        let completed = http_rx.recv().await.unwrap();
+        assert_eq!(completed.event.as_deref(), Some("completed"));
+        assert_eq!(
+            completed.left,
+            Some(0),
+            "completed must read stats after collect_due_jobs releases the lock"
+        );
+        token.cancel();
     }
 }
