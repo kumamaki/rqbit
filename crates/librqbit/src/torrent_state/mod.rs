@@ -191,6 +191,7 @@ pub struct ManagedTorrentShared {
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
     pub(crate) ratelimits: Limits,
+    pub(crate) session_limits: crate::limits::SessionLimitControl,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -262,6 +263,30 @@ impl ManagedTorrent {
     /// Per-torrent bandwidth rate limiter. Changes take effect live without restarting.
     pub fn ratelimits(&self) -> &Limits {
         &self.shared.ratelimits
+    }
+
+    /// Controls whether uploads on this torrent skip the session-level rate limiter.
+    /// Enabling bypass wakes any upload currently waiting on the session limiter
+    /// without consuming shared tokens or holding its gate.
+    pub fn set_bypass_session_upload_limit(&self, bypass: bool) {
+        self.shared.session_limits.set_upload_bypass(bypass);
+    }
+
+    /// Controls whether downloads on this torrent skip the session-level rate limiter.
+    /// Enabling bypass wakes any download currently waiting on the session limiter
+    /// without consuming shared tokens or holding its gate.
+    pub fn set_bypass_session_download_limit(&self, bypass: bool) {
+        self.shared.session_limits.set_download_bypass(bypass);
+    }
+
+    /// Whether uploads on this torrent currently skip the session-level rate limiter.
+    pub fn bypasses_session_upload_limit(&self) -> bool {
+        self.shared.session_limits.is_upload_bypassed()
+    }
+
+    /// Whether downloads on this torrent currently skip the session-level rate limiter.
+    pub fn bypasses_session_download_limit(&self) -> bool {
+        self.shared.session_limits.is_download_bypassed()
     }
 
     /// Owned snapshot of live swarm state (pieces, connected peers, wasted bytes,

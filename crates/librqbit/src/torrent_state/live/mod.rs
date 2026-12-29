@@ -550,7 +550,10 @@ impl TorrentStateLive {
                 () = async {
                     self.shared.ratelimits.prepare_for_upload(size).await;
                     if let Some(session) = self.shared.session.upgrade() {
-                        session.ratelimits.prepare_for_upload(size).await;
+                        self.shared
+                            .session_limits
+                            .prepare_upload(&session.ratelimits, size)
+                            .await;
                     }
                 } => false,
             };
@@ -906,15 +909,19 @@ impl TorrentStateLive {
         let session = self.shared.session.upgrade();
         let download_limited = combine_rate_limit_sources(
             self.shared.ratelimits.is_download_limited(LIMITED_WINDOW),
-            session
-                .as_ref()
-                .is_some_and(|s| s.ratelimits.is_download_limited(LIMITED_WINDOW)),
+            session.as_ref().is_some_and(|s| {
+                self.shared
+                    .session_limits
+                    .is_download_limited(&s.ratelimits, LIMITED_WINDOW)
+            }),
         );
         let upload_limited = combine_rate_limit_sources(
             self.shared.ratelimits.is_upload_limited(LIMITED_WINDOW),
-            session
-                .as_ref()
-                .is_some_and(|s| s.ratelimits.is_upload_limited(LIMITED_WINDOW)),
+            session.as_ref().is_some_and(|s| {
+                self.shared
+                    .session_limits
+                    .is_upload_limited(&s.ratelimits, LIMITED_WINDOW)
+            }),
         );
         let dht_nodes = if self.metadata.info.info().private {
             None
@@ -2022,16 +2029,18 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
+                let chunk_len = NonZeroU32::new(request.length).unwrap();
                 self.state
                     .shared
                     .ratelimits
-                    .prepare_for_download(NonZeroU32::new(request.length).unwrap())
+                    .prepare_for_download(chunk_len)
                     .await;
 
                 if let Some(session) = self.state.torrent().session.upgrade() {
-                    session
-                        .ratelimits
-                        .prepare_for_download(NonZeroU32::new(request.length).unwrap())
+                    self.state
+                        .torrent()
+                        .session_limits
+                        .prepare_download(&session.ratelimits, chunk_len)
                         .await;
                 }
 

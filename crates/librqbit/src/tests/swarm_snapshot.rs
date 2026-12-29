@@ -1272,3 +1272,549 @@ async fn test_upload_queue_advertises_reqq_and_serves_burst_over_128() {
     drop(stream);
     session.stop().await;
 }
+
+async fn make_shared_limit_seeder_and_peer(
+    shared: Arc<crate::limits::Limits>,
+    pieces: usize,
+    peer_id_byte: u8,
+    client_name: &str,
+) -> (
+    TempDir,
+    Arc<Session>,
+    ManagedTorrentHandle,
+    mpsc::UnboundedSender<ScriptedCommand>,
+    mpsc::UnboundedReceiver<ScriptedEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    let src_dir = create_default_random_dir_with_torrents(1, pieces * PIECE_LEN as usize, None);
+    let created = create_torrent(
+        src_dir.path(),
+        CreateTorrentOptions {
+            piece_length: Some(PIECE_LEN),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let torrent_bytes = created.as_bytes().unwrap();
+    let info_hash = created.info_hash();
+
+    let (peer_addr, peer_cmd, peer_events, peer_task) = spawn_scripted_peer(ScriptedPeerConfig {
+        info_hash,
+        peer_id_byte,
+        client_name: Some(client_name.to_owned()),
+        bitfield: vec![0u8; pieces.div_ceil(8)],
+        piece_data: Arc::new(Vec::new()),
+        metadata_info_bytes: None,
+    })
+    .await;
+
+    let session = Session::new_with_opts(
+        src_dir.path().to_path_buf(),
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            shared_ratelimits: Some(shared),
+            http_client: Some(Arc::new(StubHttpClient)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent_bytes),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(src_dir.path().to_string_lossy().into_owned()),
+                initial_peers: Some(vec![peer_addr]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    timeout(TEST_TIMEOUT, handle.wait_until_completed())
+        .await
+        .unwrap()
+        .unwrap();
+    (src_dir, session, handle, peer_cmd, peer_events, peer_task)
+}
+
+/// Shared `Arc<Limits>` across two independent sessions:
+/// - Combined upload across both sessions stays under the shared cap.
+/// - Raising the shared cap immediately wakes and speeds up both sessions.
+/// - Per-torrent limits still apply on top of the shared cap.
+/// - Closing one session while blocked on the shared cap neither holds nor
+///   drains the shared limiter for the remaining session.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_shared_ratelimits_across_sessions_and_teardown() {
+    use crate::limits::{Limits, LimitsConfig};
+    use std::time::Instant;
+
+    const PIECES: usize = 10;
+    const SHARED_SLOW_BPS: u32 = 32 * 1024; // 2 pieces/s combined across both sessions
+    const SHARED_FAST_BPS: u32 = 4 * 1024 * 1024;
+
+    let shared = Arc::new(Limits::new(LimitsConfig {
+        upload_bps: NonZeroU32::new(SHARED_SLOW_BPS),
+        download_bps: None,
+    }));
+
+    let (_dir_a, session_a, handle_a, cmd_a, mut events_a, task_a) =
+        make_shared_limit_seeder_and_peer(Arc::clone(&shared), PIECES, b'A', "SharedLimitPeer")
+            .await;
+    let (_dir_b, session_b, _handle_b, cmd_b, mut events_b, task_b) =
+        make_shared_limit_seeder_and_peer(Arc::clone(&shared), PIECES, b'B', "SharedLimitPeer")
+            .await;
+
+    wait_for_event(&mut events_a, ScriptedEvent::Connected).await;
+    wait_for_event(&mut events_b, ScriptedEvent::Connected).await;
+
+    cmd_a.send(ScriptedCommand::Interested).unwrap();
+    cmd_b.send(ScriptedCommand::Interested).unwrap();
+    for idx in 0..5u32 {
+        cmd_a
+            .send(ScriptedCommand::Request {
+                index: idx,
+                len: PIECE_LEN,
+            })
+            .unwrap();
+        cmd_b
+            .send(ScriptedCommand::Request {
+                index: idx,
+                len: PIECE_LEN,
+            })
+            .unwrap();
+    }
+
+    // Drain the initial 1-second burst (2 pieces = 32 KiB) across both sessions,
+    // then time the next 4 pieces (64 KiB combined). Under one shared 32 KiB/s
+    // bucket, 64 KiB takes ~2.0s; two independent 32 KiB/s buckets would finish
+    // in <= 0.6s.
+    let mut got_a = 0usize;
+    let mut got_b = 0usize;
+    let mut post_burst_start: Option<Instant> = None;
+    timeout(TEST_TIMEOUT, async {
+        while got_a + got_b < 6 {
+            tokio::select! {
+                Some(ev) = events_a.recv() => {
+                    if matches!(ev, ScriptedEvent::PieceReceived(_)) {
+                        got_a += 1;
+                    }
+                }
+                Some(ev) = events_b.recv() => {
+                    if matches!(ev, ScriptedEvent::PieceReceived(_)) {
+                        got_b += 1;
+                    }
+                }
+            }
+            if post_burst_start.is_none() && got_a + got_b >= 2 {
+                post_burst_start = Some(Instant::now());
+            }
+        }
+    })
+    .await
+    .expect("timed out receiving initial paced pieces across both sessions");
+    let slow_elapsed = post_burst_start.expect("burst drained").elapsed();
+    let slow_combined_bps = (4.0 * f64::from(PIECE_LEN)) / slow_elapsed.as_secs_f64();
+    assert!(
+        slow_elapsed >= Duration::from_millis(1_400),
+        "combined 64 KiB across two sessions finished too fast ({slow_elapsed:?}, {slow_combined_bps:.0} B/s) for shared 32 KiB/s cap (a={got_a}, b={got_b})"
+    );
+    assert!(
+        got_a > 0 && got_b > 0,
+        "both sessions must transfer under the shared cap (a={got_a}, b={got_b})"
+    );
+
+    // Queue 5 more pieces on each peer (10 more total; 14 remaining overall),
+    // then raise the shared limit: both sessions must wake and speed up.
+    for idx in 5..10u32 {
+        cmd_a
+            .send(ScriptedCommand::Request {
+                index: idx,
+                len: PIECE_LEN,
+            })
+            .unwrap();
+        cmd_b
+            .send(ScriptedCommand::Request {
+                index: idx,
+                len: PIECE_LEN,
+            })
+            .unwrap();
+    }
+    let remaining_pieces = (2 * PIECES) - (got_a + got_b);
+    let fast_start = Instant::now();
+    shared.set_upload_bps(NonZeroU32::new(SHARED_FAST_BPS));
+    timeout(TEST_TIMEOUT, async {
+        while got_a < PIECES || got_b < PIECES {
+            tokio::select! {
+                Some(ev) = events_a.recv(), if got_a < PIECES => {
+                    if matches!(ev, ScriptedEvent::PieceReceived(_)) {
+                        got_a += 1;
+                    }
+                }
+                Some(ev) = events_b.recv(), if got_b < PIECES => {
+                    if matches!(ev, ScriptedEvent::PieceReceived(_)) {
+                        got_b += 1;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for remaining pieces after raising shared cap");
+    let fast_elapsed = fast_start.elapsed();
+    let fast_combined_bps =
+        (remaining_pieces as f64 * f64::from(PIECE_LEN)) / fast_elapsed.as_secs_f64().max(1e-6);
+    assert!(
+        fast_combined_bps > slow_combined_bps * 3.0,
+        "raising shared cap must speed up both sessions (slow={slow_combined_bps:.0} B/s, fast={fast_combined_bps:.0} B/s, elapsed={fast_elapsed:?})"
+    );
+
+    // Per-torrent cap still applies on top of a higher shared cap:
+    // throttle handle_a to 1 B/s while handle_b uploads freely under shared 4 MiB/s.
+    handle_a.ratelimits().set_upload_bps(NonZeroU32::new(1));
+    cmd_a
+        .send(ScriptedCommand::Request {
+            index: 0,
+            len: PIECE_LEN,
+        })
+        .unwrap();
+    cmd_b
+        .send(ScriptedCommand::Request {
+            index: 0,
+            len: PIECE_LEN,
+        })
+        .unwrap();
+    wait_for_event(&mut events_b, ScriptedEvent::PieceReceived(0)).await;
+    wait_for_snapshot(
+        &handle_a,
+        "per-torrent upload cap on top of shared cap",
+        |s| s.upload_limited == Some(RateLimitSource::Torrent),
+    )
+    .await;
+    handle_a.ratelimits().set_upload_bps(None);
+    wait_for_event(&mut events_a, ScriptedEvent::PieceReceived(0)).await;
+
+    // Closing session_a while blocked on the shared cap must not hold or drain
+    // the shared limiter for session_b, WITH THE SHARED CAP LEFT UNCHANGED.
+    // At 5,461 B/s (1/3 of a 16 KiB piece per second), Limit::set caps carried
+    // tokens to the 1s burst (~5.4 KiB):
+    //   - First piece waits ~2.0s.
+    //   - Second piece (if A completed and spent 16 KiB) waits another ~3.0s (~5.0s total).
+    // When session_a stops mid-wait, it releases the gate without taking tokens,
+    // so session_b completes its piece in one wait (~2.0s, well under 3.3s).
+    const TEARDOWN_BPS: u32 = PIECE_LEN / 3;
+    shared.set_upload_bps(NonZeroU32::new(TEARDOWN_BPS));
+    cmd_a
+        .send(ScriptedCommand::Request {
+            index: 1,
+            len: PIECE_LEN,
+        })
+        .unwrap();
+    wait_for_snapshot(&handle_a, "session_a blocked on shared cap", |s| {
+        s.upload_limited == Some(RateLimitSource::Session)
+    })
+    .await;
+    let teardown_start = Instant::now();
+    cmd_b
+        .send(ScriptedCommand::Request {
+            index: 1,
+            len: PIECE_LEN,
+        })
+        .unwrap();
+    // Give session_b's upload scheduler time to dequeue the request and queue
+    // behind session_a on the shared gate.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    session_a.stop().await;
+    timeout(Duration::from_secs(8), async {
+        wait_for_event(&mut events_b, ScriptedEvent::PieceReceived(1)).await;
+    })
+    .await
+    .expect("session_b timed out waiting for piece 1 after session_a stopped");
+    let teardown_elapsed = teardown_start.elapsed();
+    assert!(
+        teardown_elapsed < Duration::from_millis(3_300),
+        "session_b took {teardown_elapsed:?} under unchanged {TEARDOWN_BPS} B/s cap after session_a stopped (expected single wait ~2.0s, not two waits ~5.0s)"
+    );
+
+    task_a.abort();
+    task_b.abort();
+    session_b.stop().await;
+}
+
+/// Per-torrent, per-direction session-limit bypass (`bypass_session_upload_limit` /
+/// `bypass_session_download_limit`) and per-torrent `RateLimitSource::Session`
+/// attribution:
+/// - Only a torrent actually waiting on the shared cap reports `RateLimitSource::Session`;
+///   an idle sibling sharing the same limiter reports `None`.
+/// - Switching a torrent to skip the shared cap mid-wait wakes it immediately
+///   without taking shared tokens or holding the gate, and stops reporting
+///   `RateLimitSource::Session`, while a sibling session stays capped.
+/// - Setting bypass at add time skips the shared cap from the first piece.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_bypass_session_ratelimits_wakes_mid_wait_per_direction() {
+    use crate::limits::{Limits, LimitsConfig};
+
+    const PIECES: usize = 3;
+
+    // 1. Upload direction: two sessions on one 1 B/s shared upload cap.
+    // First only A requests: A reports Session, idle B reports None.
+    // Then B requests too, A switches to skip mid-wait and finishes; B stays capped.
+    let shared_up = Arc::new(Limits::new(LimitsConfig {
+        upload_bps: NonZeroU32::new(1),
+        download_bps: None,
+    }));
+    let (_dir_a, session_a, handle_a, cmd_a, mut events_a, task_a) =
+        make_shared_limit_seeder_and_peer(Arc::clone(&shared_up), PIECES, b'U', "BypassUploadPeer")
+            .await;
+    let (_dir_b, session_b, handle_b, cmd_b, mut events_b, task_b) =
+        make_shared_limit_seeder_and_peer(Arc::clone(&shared_up), PIECES, b'V', "BypassUploadPeer")
+            .await;
+
+    wait_for_event(&mut events_a, ScriptedEvent::Connected).await;
+    wait_for_event(&mut events_b, ScriptedEvent::Connected).await;
+
+    cmd_a.send(ScriptedCommand::Interested).unwrap();
+    for idx in 0..u32::try_from(PIECES).unwrap() {
+        cmd_a
+            .send(ScriptedCommand::Request {
+                index: idx,
+                len: PIECE_LEN,
+            })
+            .unwrap();
+    }
+
+    wait_for_snapshot(&handle_a, "upload A waiting on shared 1 B/s cap", |s| {
+        s.upload_limited == Some(RateLimitSource::Session)
+    })
+    .await;
+    assert_eq!(
+        handle_b
+            .swarm_snapshot()
+            .expect("live snapshot B")
+            .upload_limited,
+        None,
+        "idle session B must not report RateLimitSource::Session while only A waits on the shared cap"
+    );
+
+    // Now B requests too and queues behind A on the shared cap.
+    cmd_b.send(ScriptedCommand::Interested).unwrap();
+    for idx in 0..u32::try_from(PIECES).unwrap() {
+        cmd_b
+            .send(ScriptedCommand::Request {
+                index: idx,
+                len: PIECE_LEN,
+            })
+            .unwrap();
+    }
+    wait_for_snapshot(
+        &handle_b,
+        "upload B queued behind A on shared 1 B/s cap",
+        |s| s.upload_limited == Some(RateLimitSource::Session),
+    )
+    .await;
+
+    handle_a.set_bypass_session_upload_limit(true);
+    assert!(handle_a.bypasses_session_upload_limit());
+    assert!(!handle_a.bypasses_session_download_limit());
+    assert_eq!(
+        handle_a
+            .swarm_snapshot()
+            .expect("live snapshot")
+            .upload_limited,
+        None,
+        "bypassing torrent must stop reporting RateLimitSource::Session immediately"
+    );
+
+    timeout(Duration::from_secs(3), async {
+        let mut got_a = 0usize;
+        while got_a < PIECES {
+            if let Some(ScriptedEvent::PieceReceived(_)) = events_a.recv().await {
+                got_a += 1;
+            }
+        }
+    })
+    .await
+    .expect("session A must wake mid-wait and upload all pieces after enabling upload bypass");
+
+    // B must still be held by the 1 B/s shared upload cap with zero pieces delivered.
+    wait_for_snapshot(&handle_b, "upload B stays capped on shared 1 B/s", |s| {
+        s.upload_limited == Some(RateLimitSource::Session)
+    })
+    .await;
+    assert_eq!(handle_b.stats().uploaded_bytes, 0);
+
+    task_a.abort();
+    task_b.abort();
+    session_a.stop().await;
+    session_b.stop().await;
+
+    // 2. Download direction: two sessions on one 1 B/s shared download cap.
+    // A switches to skip mid-wait and finishes; B stays capped; C starts with
+    // `bypass_session_download_limit: true` at add time and finishes without waiting.
+    let shared_down = Arc::new(Limits::new(LimitsConfig {
+        upload_bps: None,
+        download_bps: NonZeroU32::new(1),
+    }));
+
+    async fn make_downloader_and_seeder(
+        shared: Arc<Limits>,
+        peer_id_byte: u8,
+        bypass_at_add: bool,
+    ) -> (
+        TempDir,
+        TempDir,
+        Arc<Session>,
+        ManagedTorrentHandle,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let src_dir = create_default_random_dir_with_torrents(1, PIECES * PIECE_LEN as usize, None);
+        let payload = std::fs::read(src_dir.path().join("0.data")).unwrap();
+        let pieces: Vec<Vec<u8>> = payload
+            .chunks(PIECE_LEN as usize)
+            .map(|c| c.to_vec())
+            .collect();
+        let created = create_torrent(
+            src_dir.path(),
+            CreateTorrentOptions {
+                piece_length: Some(PIECE_LEN),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap();
+        let info_hash = created.info_hash();
+
+        let mut bitfield = vec![0u8; PIECES.div_ceil(8)];
+        for idx in 0..PIECES {
+            bitfield[idx / 8] |= 1 << (7 - (idx % 8));
+        }
+
+        let (peer_addr, peer_cmd, mut peer_events, peer_task) =
+            spawn_scripted_peer(ScriptedPeerConfig {
+                info_hash,
+                peer_id_byte,
+                client_name: Some("BypassDownloadSeeder".to_owned()),
+                bitfield,
+                piece_data: Arc::new(pieces),
+                metadata_info_bytes: None,
+            })
+            .await;
+
+        let responder = tokio::spawn(async move {
+            let mut unchoked = false;
+            while let Some(ev) = peer_events.recv().await {
+                match ev {
+                    ScriptedEvent::Connected | ScriptedEvent::Interested if !unchoked => {
+                        unchoked = true;
+                        let _ = peer_cmd.send(ScriptedCommand::Unchoke);
+                    }
+                    ScriptedEvent::Request(idx) => {
+                        let _ = peer_cmd.send(ScriptedCommand::Piece {
+                            index: idx,
+                            corrupt: false,
+                        });
+                    }
+                    ScriptedEvent::Disconnected => break,
+                    _ => {}
+                }
+            }
+            peer_task.abort();
+        });
+
+        let out_dir = TempDir::new().unwrap();
+        let session = Session::new_with_opts(
+            out_dir.path().to_path_buf(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                shared_ratelimits: Some(shared),
+                http_client: Some(Arc::new(StubHttpClient)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    output_folder: Some(out_dir.path().to_string_lossy().into_owned()),
+                    initial_peers: Some(vec![peer_addr]),
+                    bypass_session_download_limit: bypass_at_add,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        (src_dir, out_dir, session, handle, responder)
+    }
+
+    let (_src_da, _out_da, dl_session_a, dl_handle_a, resp_da) =
+        make_downloader_and_seeder(Arc::clone(&shared_down), b'X', false).await;
+    let (_src_db, _out_db, dl_session_b, dl_handle_b, resp_db) =
+        make_downloader_and_seeder(Arc::clone(&shared_down), b'Y', false).await;
+
+    wait_for_snapshot(
+        &dl_handle_a,
+        "download A waiting on shared 1 B/s cap",
+        |s| s.download_limited == Some(RateLimitSource::Session),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    dl_handle_a.set_bypass_session_download_limit(true);
+    assert!(dl_handle_a.bypasses_session_download_limit());
+    assert!(!dl_handle_a.bypasses_session_upload_limit());
+    assert_eq!(
+        dl_handle_a
+            .swarm_snapshot()
+            .expect("live snapshot")
+            .download_limited,
+        None,
+        "bypassing download torrent must stop reporting RateLimitSource::Session immediately"
+    );
+
+    timeout(Duration::from_secs(3), dl_handle_a.wait_until_completed())
+        .await
+        .expect("download A must wake mid-wait and complete after enabling download bypass")
+        .unwrap();
+
+    wait_for_snapshot(
+        &dl_handle_b,
+        "download B stays capped on shared 1 B/s",
+        |s| s.download_limited == Some(RateLimitSource::Session),
+    )
+    .await;
+    assert_eq!(dl_handle_b.stats().progress_bytes, 0);
+
+    // Add-time bypass finishes immediately without ever waiting on the 1 B/s shared cap.
+    let (_src_dc, _out_dc, dl_session_c, dl_handle_c, resp_dc) =
+        make_downloader_and_seeder(Arc::clone(&shared_down), b'Z', true).await;
+    timeout(Duration::from_secs(3), dl_handle_c.wait_until_completed())
+        .await
+        .expect("download C with add-time bypass must complete immediately")
+        .unwrap();
+
+    resp_da.abort();
+    resp_db.abort();
+    resp_dc.abort();
+    dl_session_a.stop().await;
+    dl_session_b.stop().await;
+    dl_session_c.stop().await;
+}

@@ -1,5 +1,5 @@
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -84,11 +84,23 @@ impl Limit {
     }
 
     async fn acquire(&self, size: NonZeroU32) {
+        self.acquire_with_tracker(size, None).await;
+    }
+
+    async fn acquire_with_tracker(&self, size: NonZeroU32, tracker: Option<&DirectionControl>) {
         if self.current_bps.load(Ordering::Acquire) == 0 {
             return;
         }
 
-        let _gate = self.gate.lock().await;
+        let _gate = match self.gate.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Queuing behind another waiter on the shared gate counts as a
+                // session-limit wait for this torrent.
+                let _queue_guard = tracker.map(DirectionControl::begin_wait);
+                self.gate.lock().await
+            }
+        };
         let needed_nano_bytes = u128::from(size.get()) * NANOS_PER_SEC;
         let mut waited = false;
 
@@ -122,10 +134,12 @@ impl Limit {
             };
 
             let guard = WaitGuard { state: &self.state };
+            let torrent_guard = tracker.map(DirectionControl::begin_wait);
             tokio::select! {
                 () = tokio::time::sleep(wait_dur) => {}
                 () = changed_notified => {}
             }
+            drop(torrent_guard);
             drop(guard);
             waited = true;
         }
@@ -225,6 +239,154 @@ impl Limits {
 
     pub(crate) fn is_upload_limited(&self, window: Duration) -> bool {
         self.up.is_limited(window)
+    }
+}
+
+#[derive(Default)]
+struct DirectionWaitState {
+    active_waiters: usize,
+    last_throttled: Option<Instant>,
+}
+
+struct DirectionWaitGuard<'a> {
+    control: &'a DirectionControl,
+}
+
+impl Drop for DirectionWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.control.wait.lock();
+        s.active_waiters -= 1;
+        if self.control.is_bypassed() {
+            s.last_throttled = None;
+        } else {
+            s.last_throttled = Some(Instant::now());
+        }
+    }
+}
+
+struct DirectionControl {
+    bypassed: AtomicBool,
+    became_bypassed: Notify,
+    wait: Mutex<DirectionWaitState>,
+}
+
+impl DirectionControl {
+    fn new(bypassed: bool) -> Self {
+        Self {
+            bypassed: AtomicBool::new(bypassed),
+            became_bypassed: Notify::new(),
+            wait: Mutex::new(DirectionWaitState::default()),
+        }
+    }
+
+    fn is_bypassed(&self) -> bool {
+        self.bypassed.load(Ordering::Acquire)
+    }
+
+    fn set(&self, bypass: bool) {
+        let prev = self.bypassed.swap(bypass, Ordering::AcqRel);
+        if bypass {
+            self.wait.lock().last_throttled = None;
+            if !prev {
+                self.became_bypassed.notify_waiters();
+            }
+        }
+    }
+
+    fn begin_wait(&self) -> DirectionWaitGuard<'_> {
+        let mut s = self.wait.lock();
+        s.active_waiters += 1;
+        s.last_throttled = Some(Instant::now());
+        DirectionWaitGuard { control: self }
+    }
+
+    fn is_limited(&self, session_limiter_limited: bool, window: Duration) -> bool {
+        if self.is_bypassed() || !session_limiter_limited {
+            return false;
+        }
+        let s = self.wait.lock();
+        if s.active_waiters > 0 {
+            return true;
+        }
+        s.last_throttled
+            .is_some_and(|t| Instant::now().saturating_duration_since(t) <= window)
+    }
+
+    async fn wait_until_bypassed(&self) {
+        loop {
+            let notified = self.became_bypassed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_bypassed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Per-torrent, per-direction session rate-limit control: bypass switch plus
+/// wait marks scoped to this torrent's own transfers (never to sibling torrents
+/// sharing the same session limiter).
+pub(crate) struct SessionLimitControl {
+    down: DirectionControl,
+    up: DirectionControl,
+}
+
+impl SessionLimitControl {
+    pub(crate) fn new(bypass_download: bool, bypass_upload: bool) -> Self {
+        Self {
+            down: DirectionControl::new(bypass_download),
+            up: DirectionControl::new(bypass_upload),
+        }
+    }
+
+    pub(crate) fn is_download_bypassed(&self) -> bool {
+        self.down.is_bypassed()
+    }
+
+    pub(crate) fn is_upload_bypassed(&self) -> bool {
+        self.up.is_bypassed()
+    }
+
+    pub(crate) fn set_download_bypass(&self, bypass: bool) {
+        self.down.set(bypass);
+    }
+
+    pub(crate) fn set_upload_bypass(&self, bypass: bool) {
+        self.up.set(bypass);
+    }
+
+    pub(crate) async fn prepare_download(&self, session_limits: &Limits, size: NonZeroU32) {
+        if self.down.is_bypassed() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = self.down.wait_until_bypassed() => {}
+            () = session_limits.down.acquire_with_tracker(size, Some(&self.down)) => {}
+        }
+    }
+
+    pub(crate) async fn prepare_upload(&self, session_limits: &Limits, size: NonZeroU32) {
+        if self.up.is_bypassed() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = self.up.wait_until_bypassed() => {}
+            () = session_limits.up.acquire_with_tracker(size, Some(&self.up)) => {}
+        }
+    }
+
+    pub(crate) fn is_download_limited(&self, session_limits: &Limits, window: Duration) -> bool {
+        self.down
+            .is_limited(session_limits.down.is_limited(window), window)
+    }
+
+    pub(crate) fn is_upload_limited(&self, session_limits: &Limits, window: Duration) -> bool {
+        self.up
+            .is_limited(session_limits.up.is_limited(window), window)
     }
 }
 
@@ -391,5 +553,43 @@ mod tests {
         // After more than 1s with no waiting, limited returns to false.
         tokio::time::advance(Duration::from_millis(1_001)).await;
         assert!(!limits.is_download_limited(WINDOW));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_gate_with_tokens_to_spare_does_not_report_torrent_limited() {
+        let limits = Arc::new(Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(BLOCK * 100),
+            upload_bps: NonZeroU32::new(BLOCK * 100),
+        }));
+        let control = Arc::new(SessionLimitControl::new(false, false));
+        let block = NonZeroU32::new(BLOCK).unwrap();
+
+        // Hold the gate directly while tokens are plentiful so a tracked acquire
+        // misses `try_lock()` and queues without ever sleeping for tokens.
+        let gate_guard = limits.down.gate.lock().await;
+
+        let limits_task = Arc::clone(&limits);
+        let control_task = Arc::clone(&control);
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            control_task.prepare_download(&limits_task, block).await;
+            let _ = done_tx.send(());
+        });
+
+        // Let the spawned task reach `gate.lock().await` and mark `DirectionControl`.
+        tokio::task::yield_now().await;
+        assert!(done_rx.try_recv().is_err());
+        assert!(
+            !control.is_download_limited(&limits, WINDOW),
+            "queuing behind an unthrottled gate must not report limited while waiting"
+        );
+
+        drop(gate_guard);
+        waiter.await.unwrap();
+        assert!(done_rx.try_recv().is_ok());
+        assert!(
+            !control.is_download_limited(&limits, WINDOW),
+            "queuing behind an unthrottled gate must not report limited after release"
+        );
     }
 }

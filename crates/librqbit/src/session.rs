@@ -144,7 +144,7 @@ pub struct Session {
 
     // Limits and throttling
     pub(crate) concurrent_initialize_semaphore: Arc<tokio::sync::Semaphore>,
-    pub ratelimits: Limits,
+    pub ratelimits: Arc<Limits>,
 
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
@@ -294,6 +294,14 @@ pub struct AddTorrentOptions {
 
     #[serde(default)]
     pub ratelimits: LimitsConfig,
+
+    /// When true, uploads on this torrent bypass the session-level rate limiter.
+    #[serde(default)]
+    pub bypass_session_upload_limit: bool,
+
+    /// When true, downloads on this torrent bypass the session-level rate limiter.
+    #[serde(default)]
+    pub bypass_session_download_limit: bool,
 
     /// Initial peers to start of with.
     pub initial_peers: Option<Vec<SocketAddr>>,
@@ -512,6 +520,7 @@ fn validate_custom_network_options(opts: &SessionOptions) -> Result<(), CustomNe
         runtime_worker_threads: _,
         root_span: _,
         ratelimits: _,
+        shared_ratelimits: _,
         blocklist_url: _,
         allowlist_url: _,
         trackers: _,
@@ -598,6 +607,7 @@ fn validate_outbound_ip_filter_options(
         runtime_worker_threads: _,
         root_span: _,
         ratelimits: _,
+        shared_ratelimits: _,
         blocklist_url: _,
         allowlist_url: _,
         trackers: _,
@@ -700,6 +710,10 @@ pub struct SessionOptions {
 
     pub ratelimits: LimitsConfig,
 
+    /// Optional limiter shared across multiple [`Session`]s. When `Some`, the
+    /// session uses this limiter in place of creating one from [`Self::ratelimits`].
+    pub shared_ratelimits: Option<Arc<Limits>>,
+
     pub blocklist_url: Option<String>,
     pub allowlist_url: Option<String>,
 
@@ -751,6 +765,7 @@ impl Default for SessionOptions {
             runtime_worker_threads: None,
             root_span: None,
             ratelimits: LimitsConfig::default(),
+            shared_ratelimits: None,
             blocklist_url: None,
             allowlist_url: None,
             trackers: HashSet::new(),
@@ -1108,7 +1123,9 @@ impl Session {
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
                 udp_tracker_client,
-                ratelimits: Limits::new(opts.ratelimits),
+                ratelimits: opts
+                    .shared_ratelimits
+                    .unwrap_or_else(|| Arc::new(Limits::new(opts.ratelimits))),
                 ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
@@ -1850,6 +1867,10 @@ impl Session {
                     _disable_upload: self._disable_upload,
                 },
                 ratelimits: Limits::new(opts.ratelimits),
+                session_limits: crate::limits::SessionLimitControl::new(
+                    opts.bypass_session_download_limit,
+                    opts.bypass_session_upload_limit,
+                ),
                 connector: self.connector.clone(),
                 session: Arc::downgrade(self),
                 magnet_name: name,
