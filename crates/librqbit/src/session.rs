@@ -511,6 +511,7 @@ fn validate_custom_network_options(opts: &SessionOptions) -> Result<(), CustomNe
         disable_trackers: _,
         fastresume: _,
         persistence,
+        bitv_factory: _,
         peer_id: _,
         listen,
         connect,
@@ -597,6 +598,7 @@ fn validate_outbound_ip_filter_options(
         disable_trackers: _,
         fastresume: _,
         persistence,
+        bitv_factory: _,
         peer_id: _,
         // Inbound seeding listeners are intentionally allowed with outbound_ip_filter.
         listen: _,
@@ -686,6 +688,10 @@ pub struct SessionOptions {
     /// all remembered torrents will continue where they left off.
     pub persistence: Option<SessionPersistenceConfig>,
 
+    /// Optional custom piece-bitfield store. When `Some`, replaces the default
+    /// non-persistent or persistence-backed [`BitVFactory`].
+    pub bitv_factory: Option<Arc<dyn BitVFactory>>,
+
     /// The peer ID to use. If not specified, a random one will be generated.
     pub peer_id: Option<Id20>,
 
@@ -756,6 +762,7 @@ impl Default for SessionOptions {
             disable_trackers: false,
             fastresume: false,
             persistence: None,
+            bitv_factory: None,
             peer_id: None,
             listen: None,
             connect: None,
@@ -943,7 +950,9 @@ impl Session {
             )> {
                 macro_rules! make_result {
                     ($store:expr) => {
-                        if opts.fastresume {
+                        if let Some(factory) = opts.bitv_factory.clone() {
+                            Ok((Some($store), factory))
+                        } else if opts.fastresume {
                             Ok((Some($store.clone()), $store))
                         } else {
                             Ok((Some($store), Arc::new(NonPersistentBitVFactory {})))
@@ -972,7 +981,12 @@ impl Session {
                         let p = Arc::new(PostgresSessionStorage::new(connection_string).await?);
                         make_result!(p)
                     }
-                    None => Ok((None, Arc::new(NonPersistentBitVFactory {}))),
+                    None => Ok((
+                        None,
+                        opts.bitv_factory
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(NonPersistentBitVFactory {})),
+                    )),
                 }
             }
 

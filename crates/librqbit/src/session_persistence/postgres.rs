@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 
 use crate::{
-    api::TorrentIdOrHash, bitv::BitV, bitv_factory::BitVFactory, session::TorrentId,
-    torrent_state::ManagedTorrentHandle, type_aliases::BF,
+    api::TorrentIdOrHash,
+    bitv::BitV,
+    bitv_factory::{BitVFactory, LoadedBitV},
+    session::TorrentId,
+    torrent_state::ManagedTorrentHandle,
+    type_aliases::BF,
 };
 use anyhow::Context;
 use futures::{StreamExt, stream::BoxStream};
@@ -264,7 +268,7 @@ impl BitV for PgBitfield {
 
 #[async_trait::async_trait]
 impl BitVFactory for PostgresSessionStorage {
-    async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>> {
+    async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<LoadedBitV> {
         #[derive(sqlx::FromRow)]
         struct HaveBitfield {
             have_bitfield: Option<Vec<u8>>,
@@ -295,14 +299,17 @@ impl BitVFactory for PostgresSessionStorage {
         };
 
         let hb = hb.have_bitfield;
-        Ok(hb.map(|b| {
-            PgBitfield {
-                torrent_id: id,
-                inmem: BF::from_boxed_slice(b.into_boxed_slice()),
-                pool: self.pool.clone(),
-            }
-            .into_dyn()
-        }))
+        Ok(match hb {
+            Some(b) => LoadedBitV::SampleCheck(
+                PgBitfield {
+                    torrent_id: id,
+                    inmem: BF::from_boxed_slice(b.into_boxed_slice()),
+                    pool: self.pool.clone(),
+                }
+                .into_dyn(),
+            ),
+            None => LoadedBitV::Missing,
+        })
     }
 
     async fn store_initial_check(

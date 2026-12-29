@@ -3,7 +3,7 @@ use std::{any::TypeId, collections::HashMap, path::PathBuf};
 use crate::{
     api::TorrentIdOrHash,
     bitv::{BitV, DiskBackedBitV},
-    bitv_factory::BitVFactory,
+    bitv_factory::{BitVFactory, LoadedBitV},
     session::TorrentId,
     spawn_utils::BlockingSpawner,
     storage::filesystem::FilesystemStorageFactory,
@@ -186,16 +186,16 @@ impl JsonSessionPersistenceStore {
 
 #[async_trait::async_trait]
 impl BitVFactory for JsonSessionPersistenceStore {
-    async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>> {
+    async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<LoadedBitV> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
         match DiskBackedBitV::new(filename, self.spawner.clone()).await {
-            Ok(bitv) => Ok(Some(bitv.into_dyn())),
+            Ok(bitv) => Ok(LoadedBitV::SampleCheck(bitv.into_dyn())),
             Err(e) => {
                 if let Some(e) = e.downcast_ref::<std::io::Error>()
                     && matches!(e.kind(), std::io::ErrorKind::NotFound)
                 {
-                    return Ok(None);
+                    return Ok(LoadedBitV::Missing);
                 }
                 return Err(e);
             }

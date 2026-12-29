@@ -89,6 +89,8 @@ pub use error::{Error, Result};
 
 pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};
+pub use bitv::{BitV, BoxBitV, bitv_from_bytes};
+pub use bitv_factory::{BitVFactory, LoadedBitV};
 pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_torrent};
 pub use dht;
 pub use librqbit_core::http;
@@ -114,7 +116,7 @@ pub use tracker_comms::{
     ReannounceResult, RedactedTrackerUrl, SetTrackersError, StoppedAnnounces, TrackerFailureReason,
     TrackerOrigin, TrackerState, TrackerStatus, UdpTrackerError,
 };
-pub use type_aliases::FileInfos;
+pub use type_aliases::{BF, FileInfos};
 
 pub use buffers::*;
 pub use clone_to_owned::CloneToOwned;

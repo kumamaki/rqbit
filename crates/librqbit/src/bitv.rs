@@ -16,6 +16,11 @@ pub trait BitV: Send + Sync {
 
 pub type BoxBitV = Box<dyn BitV>;
 
+/// Construct an in-memory [`BoxBitV`] from raw MSB-first piece bitfield bytes.
+pub fn bitv_from_bytes(bytes: impl Into<Box<[u8]>>) -> BoxBitV {
+    Box::new(BitBox::<u8, Msb0>::from_boxed_slice(bytes.into()))
+}
+
 struct DiskFlushRequest {
     snapshot: BitBox<u8, Msb0>,
 }
